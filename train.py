@@ -357,6 +357,19 @@ def compute_ctc_loss(
     return loss
 
 
+def get_refine_loss_weight(
+    step: int,
+    total_steps: int,
+    target_weight: float,
+    warmup_ratio: float,
+) -> float:
+    """Linearly warm up Step-2 CTC-Refine loss weight from 0 -> target_weight over warmup_ratio."""
+    if warmup_ratio <= 0.0 or total_steps <= 0:
+        return target_weight
+    warmup_steps = max(1, int(total_steps * min(1.0, warmup_ratio)))
+    return target_weight * min(1.0, (step + 1) / float(warmup_steps))
+
+
 def compute_batch_loss(
     model: DeepThinNMT,
     batch,
@@ -551,7 +564,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup_steps", type=int, default=20)
     p.add_argument("--min_lr_ratio", type=float, default=0.05)
     p.add_argument("--label_smoothing", type=float, default=0.05)
-    p.add_argument("--refine_loss_weight", type=float, default=1.0)
+    p.add_argument(
+        "--refine_loss_weight",
+        type=float,
+        default=0.5,
+        help="Target Step-2 loss weight for ctc_refine (default: 0.5 per 3k-step PoC)",
+    )
+    p.add_argument(
+        "--refine_loss_warmup_ratio",
+        type=float,
+        default=0.30,
+        help="Fraction of total steps to linearly warm up refine_loss_weight 0 -> target (default: 0.30; 0.0 = constant)",
+    )
     p.add_argument("--grad_clip", type=float, default=1.0)
 
     # EMA, QAT, AMP & Checkpoints
@@ -760,6 +784,18 @@ def main() -> None:
                 f"{qat_start_step}/{total_steps} (qat_start_ratio={args.qat_start_ratio:.2f})."
             )
 
+    if cfg.decoder_type == "ctc_refine":
+        refine_warmup_steps = (
+            max(1, int(total_steps * min(1.0, args.refine_loss_warmup_ratio)))
+            if args.refine_loss_warmup_ratio > 0.0
+            else 0
+        )
+        print(
+            f"[Refine] Step-2 loss weight target={args.refine_loss_weight:.2f}, "
+            f"warmup={refine_warmup_steps}/{total_steps} steps "
+            f"(ratio={args.refine_loss_warmup_ratio:.2f}), topk={cfg.ctc_refine_topk}."
+        )
+
     # 7. Training Loop
     ctc_loss_fn = nn.CTCLoss(blank=cfg.pad_id, zero_infinity=True)
     save_dir = Path(args.save_dir) if args.save_dir else None
@@ -784,13 +820,20 @@ def main() -> None:
                     f"(lr={lr_now:.2e}) on {n_qat} Linear layers."
                 )
 
+            cur_refine_weight = (
+                get_refine_loss_weight(
+                    global_step, total_steps, args.refine_loss_weight, args.refine_loss_warmup_ratio
+                )
+                if cfg.decoder_type == "ctc_refine"
+                else args.refine_loss_weight
+            )
             loss, metrics = compute_batch_loss(
                 model=model,
                 batch=batch,
                 device=device,
                 ctc_loss_fn=ctc_loss_fn,
                 label_smoothing=args.label_smoothing,
-                refine_loss_weight=args.refine_loss_weight,
+                refine_loss_weight=cur_refine_weight,
                 amp_enabled=amp_enabled,
                 amp_dtype=amp_dtype,
             )
@@ -831,7 +874,7 @@ def main() -> None:
                     lr_now = scheduler.get_last_lr()[0]
                     extra = ""
                     if "loss_step1" in metrics:
-                        extra = f" | l1: {metrics['loss_step1']:.4f} | l2: {metrics['loss_step2']:.4f}"
+                        extra = f" | l1: {metrics['loss_step1']:.4f} | l2: {metrics['loss_step2']:.4f} | w_ref: {cur_refine_weight:.2f}"
                     print(
                         f"    step {global_step:05d} | lr: {lr_now:.2e} | loss: {metrics['loss']:.4f}{extra} | "
                         f"elapsed: {time.perf_counter() - t_start:.1f}s"
