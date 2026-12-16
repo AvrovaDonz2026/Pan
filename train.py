@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import json
 import math
 import os
@@ -172,7 +173,7 @@ class ParallelTextDataset(Dataset):
                 line = line.strip()
                 if not line:
                     continue
-                if is_jsonl or line.startswith("{"):
+                if is_jsonl:
                     obj = json.loads(line)
                     src_txt = str(obj.get(src_key, "")).strip()
                     tgt_txt = str(obj.get(tgt_key, "")).strip()
@@ -447,7 +448,12 @@ def save_checkpoint(
     }
     tmp_path = path.with_suffix(".pt.tmp")
     torch.save(payload, tmp_path)
-    tmp_path.replace(path)
+    try:
+        tmp_path.replace(path)
+    except OSError:
+        torch.save(payload, path)
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 @torch.inference_mode()
@@ -698,7 +704,7 @@ def main() -> None:
     # 4. DataLoaders with LengthBucketSampler
     train_lengths = [len(train_ds[i][0]) + len(train_ds[i][1]) for i in range(len(train_ds))]
     train_sampler = LengthBucketSampler(train_lengths, batch_size=args.batch_size, shuffle=True, seed=args.seed)
-    collate_fn = lambda b: collate_nmt(b, cfg.pad_id, cfg.bos_id, cfg.eos_id)
+    collate_fn = functools.partial(collate_nmt, pad_id=cfg.pad_id, bos_id=cfg.bos_id, eos_id=cfg.eos_id)
     train_loader = DataLoader(
         train_ds,
         batch_sampler=train_sampler,

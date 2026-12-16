@@ -35,12 +35,13 @@ import torch.nn.functional as F
 def fake_quant_per_channel_int8(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """
     Symmetric per-output-channel INT8 weight fake quantization with Straight-Through Estimator (STE).
-    Quantization grid: [-127, 127] per row (dim=0).
+    Computed in FP32 to prevent FP16/BF16 AMP underflow/NaN. Quantization grid: [-127, 127] per row.
     """
-    reduce_dims = tuple(range(1, weight.ndim))
-    max_abs = weight.detach().abs().amax(dim=reduce_dims, keepdim=True)
+    w_f = weight.float()
+    reduce_dims = tuple(range(1, w_f.ndim))
+    max_abs = w_f.detach().abs().amax(dim=reduce_dims, keepdim=True)
     scale = (max_abs / 127.0).clamp(min=eps)
-    w_q = torch.clamp(torch.round(weight / scale), -127.0, 127.0) * scale
+    w_q = (torch.clamp(torch.round(w_f / scale), -127.0, 127.0) * scale).to(weight.dtype)
     return weight + (w_q - weight).detach()
 
 
@@ -48,12 +49,16 @@ def fake_quant_per_tensor_quint8(x: torch.Tensor, eps: float = 1e-8) -> torch.Te
     """
     Dynamic per-tensor asymmetric quint8 [0, 255] activation fake quantization with STE,
     matching PyTorch `quantize_dynamic` linear input quantization.
+    Computed in FP32 to prevent FP16 AMP underflow/NaN when clamping scale >= eps.
     """
-    x_min = x.detach().amin()
-    x_max = x.detach().amax()
+    x_f = x.float()
+    x_det = x_f.detach()
+    zero = torch.zeros((), device=x.device, dtype=torch.float32)
+    x_min = torch.minimum(x_det.amin(), zero)
+    x_max = torch.maximum(x_det.amax(), zero)
     scale = ((x_max - x_min) / 255.0).clamp(min=eps)
     zp = torch.clamp(torch.round(-x_min / scale), 0.0, 255.0)
-    x_q = (torch.clamp(torch.round(x / scale + zp), 0.0, 255.0) - zp) * scale
+    x_q = ((torch.clamp(torch.round(x_f / scale + zp), 0.0, 255.0) - zp) * scale).to(x.dtype)
     return x + (x_q - x).detach()
 
 
