@@ -11,7 +11,7 @@ Features:
      - Exports compact JSON format and reports held-out token/sentence coverage
        and output-projection compression ratio.
      - Provides runtime `build_sentence_shortlist(src_ids)` directly compatible
-       with `DeepThinNMT.translate_ssru_greedy(..., shortlist_ids=...)`.
+       with `DeepThinNMT.translate_greedy(..., shortlist_ids=...)` (`ssru`, `ctc`, `ctc_refine`).
   2. INT8 Quantization Exporter & Multi-Depth Batch=1 CPU Latency Scanner:
      - Dynamically imports `model.py` (if present in the repo directory) or falls
        back to `deep_thin_nmt_poc.py` (NMTConfig & DeepThinNMT interface).
@@ -121,7 +121,8 @@ class LexicalShortlistBuilder:
         self.vocab_size = vocab_size
         self.top_k = top_k
         self.global_top_k = global_top_k
-        self.special_ids = sorted(set(int(i) for i in special_ids))
+        # Always include pad_id=0 (also CTC blank_id) in reserved special tokens
+        self.special_ids = sorted(set(int(i) for i in special_ids) | {0})
         self.scoring = scoring  # "pmi_cond", "cond_prob", or "dice"
         self.position_decay = position_decay
 
@@ -404,7 +405,7 @@ def benchmark_single_config(
     dec_layers: int = 1,
     src_len: int = 24,
     out_len: int = 24,
-    shortlist_k: int = 128,
+    shortlist_k: int = 512,  # Pareto knee from PoC 1 (coverage vs. latency)
     warmup: int = 5,
     iters: int = 20,
     num_threads: int = 4,
@@ -437,14 +438,24 @@ def benchmark_single_config(
         exported_mb = out_path.stat().st_size / (1024.0 ** 2)
 
     src_ids = torch.randint(4, min(256, vocab_size - 1), (1, src_len), dtype=torch.long)
-    # Exclude eos_id=2 so untrained weights consistently run full `out_len` AR steps
-    sl_ids = torch.arange(3, min(3 + shortlist_k, vocab_size), dtype=torch.long)
+    if shortlist_k > 0:
+        if decoder_type == "ssru":
+            # Exclude eos_id=2 so untrained weights consistently run full `out_len` AR steps
+            sl_ids: Optional[torch.Tensor] = torch.arange(3, min(3 + shortlist_k, vocab_size), dtype=torch.long)
+        else:
+            # Always include pad_id=0 (CTC blank_id) in shortlist for ctc / ctc_refine
+            non_blank = torch.arange(3, min(3 + max(0, shortlist_k - 1), vocab_size), dtype=torch.long)
+            sl_ids = torch.cat([torch.tensor([0], dtype=torch.long), non_blank], dim=0)
+    else:
+        sl_ids = None
 
     for _ in range(warmup):
         if decoder_type == "ssru":
             q_model.translate_ssru_greedy(src_ids, max_new_tokens=out_len, shortlist_ids=sl_ids)
+        elif decoder_type == "ctc_refine":
+            q_model.translate_ctc_refine_greedy(src_ids, shortlist_ids=sl_ids)
         else:
-            q_model.translate_ctc_greedy(src_ids)
+            q_model.translate_ctc_greedy(src_ids, shortlist_ids=sl_ids)
 
     enc_times: List[float] = []
     dec_times: List[float] = []
@@ -454,8 +465,11 @@ def benchmark_single_config(
         if decoder_type == "ssru":
             toks, te, td = q_model.translate_ssru_greedy(src_ids, max_new_tokens=out_len, shortlist_ids=sl_ids)
             gen_lens.append(max(1, len(toks)))
+        elif decoder_type == "ctc_refine":
+            toks, te, td = q_model.translate_ctc_refine_greedy(src_ids, shortlist_ids=sl_ids)
+            gen_lens.append(max(1, out_len))
         else:
-            toks, te, td = q_model.translate_ctc_greedy(src_ids)
+            toks, te, td = q_model.translate_ctc_greedy(src_ids, shortlist_ids=sl_ids)
             gen_lens.append(max(1, out_len))
         enc_times.append(te * 1000.0)
         dec_times.append(td * 1000.0)
@@ -522,7 +536,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Architecture scan options
     p.add_argument("--enc_layers", type=int, nargs="+", default=[6, 8, 10, 12])
-    p.add_argument("--decoders", type=str, nargs="+", default=["ssru", "ctc"], choices=["ssru", "ctc"])
+    p.add_argument("--decoders", type=str, nargs="+", default=["ssru", "ctc"], choices=["ssru", "ctc", "ctc_refine"])
     p.add_argument("--vocab_size", type=int, default=16384)
     p.add_argument("--d_model", type=int, default=256)
     p.add_argument("--n_heads", type=int, default=8)
@@ -530,7 +544,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--dec_layers", type=int, default=1)
     p.add_argument("--src_len", type=int, default=24)
     p.add_argument("--out_len", type=int, default=24)
-    p.add_argument("--shortlist_k", type=int, default=128, help="Runtime shortlist size during SSRU benchmark")
+    p.add_argument("--shortlist_k", type=int, default=512, help="Runtime shortlist size during decoder benchmark (default 512 = Pareto knee from PoC 1; 0 = full vocab)")
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--num_threads", type=int, default=min(4, os.cpu_count() or 2))
@@ -585,7 +599,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"Config       : vocab={args.vocab_size}, d_model={args.d_model}, n_heads={args.n_heads}, "
             f"d_ff={args.d_ff}, dec_layers={args.dec_layers}\n"
             f"Runtime      : PyTorch {torch.__version__} | threads={args.num_threads} (logical CPUs={os.cpu_count()}) | "
-            f"batch=1 | src={args.src_len} -> out={args.out_len} | SSRU shortlist_k={args.shortlist_k} | iters={args.iters}\n"
+            f"batch=1 | src={args.src_len} -> out={args.out_len} | shortlist_k={args.shortlist_k} | iters={args.iters}\n"
         )
 
         rows: List[BenchRow] = []

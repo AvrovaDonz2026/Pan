@@ -429,6 +429,7 @@ def save_checkpoint(
         "epoch": epoch,
         "best_loss": best_loss,
         "qat_enabled": model.qat_enabled,
+        "qat_quantize_activations": getattr(model, "qat_quantize_activations", True),
         "args": vars(args),
     }
     tmp_path = path.with_suffix(".pt.tmp")
@@ -531,6 +532,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--share_enc_layers", action="store_true", help="Share weights every 2 encoder layers")
     p.add_argument("--ctc_upsample", type=int, default=2)
     p.add_argument("--ctc_refine_layers", type=int, default=1)
+    p.add_argument(
+        "--ctc_refine_topk",
+        type=int,
+        default=4,
+        help="Top-k soft probability feedback for ctc_refine Step 2 (1=hard argmax, default=4 detached soft)",
+    )
     p.add_argument("--max_len", type=int, default=256)
     p.add_argument("--dropout", type=float, default=0.05)
 
@@ -550,7 +557,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # EMA, QAT, AMP & Checkpoints
     p.add_argument("--ema", action="store_true", help="Enable EMA weights (default decay=0.999)")
     p.add_argument("--ema_decay", type=float, default=0.0, help="Explicit EMA decay (>0 enables EMA)")
-    p.add_argument("--qat", action="store_true", help="Enable per-channel INT8 fake-quantization QAT")
+    p.add_argument("--qat", action="store_true", help="Enable Weight + Activation STE QAT")
+    p.add_argument(
+        "--qat_start_ratio",
+        type=float,
+        default=0.85,
+        help="Fraction of total steps after which to activate QAT when --qat is enabled (default: 0.85 = last 15% low-LR tail; 0.0 = from step 1)",
+    )
+    p.add_argument(
+        "--qat_weight_only",
+        action="store_true",
+        help="Disable dynamic quint8 activation fake-quantization in QATLinear (weight-only STE)",
+    )
     p.add_argument("--bf16", action="store_true", help="Enable CPU BF16 autocast")
     p.add_argument("--no_amp", action="store_true", help="Disable AMP and force FP32")
     p.add_argument("--save_dir", type=str, default=None, help="Directory to save checkpoints (latest.pt / best.pt)")
@@ -632,6 +650,7 @@ def main() -> None:
             share_enc_layers=args.share_enc_layers,
             ctc_upsample=args.ctc_upsample,
             ctc_refine_layers=args.ctc_refine_layers,
+            ctc_refine_topk=args.ctc_refine_topk,
             max_len=args.max_len,
             dropout=args.dropout,
             pad_id=pad_id,
@@ -641,9 +660,6 @@ def main() -> None:
         )
 
     model = DeepThinNMT(cfg)
-    if args.qat or (resume_ckpt is not None and resume_ckpt.get("qat_enabled", False)):
-        n_qat = model.enable_qat(True)
-        print(f"[QAT] Enabled per-channel INT8 fake quantization on {n_qat} Linear layers.")
 
     size_info = estimate_model_size(model)
     print(
@@ -717,6 +733,33 @@ def main() -> None:
             args.epochs = start_epoch
         print(f"[Resume] Restored state: starting at epoch={start_epoch}, global_step={global_step}, best_loss={best_loss:.4f}")
 
+    # Configure immediate or delayed QAT activation (preserving optimizer/EMA parameter identity)
+    qat_quantize_activations = not args.qat_weight_only
+    qat_mode_label = "Weight+Activation" if qat_quantize_activations else "Weight-only"
+    qat_start_step = int(total_steps * max(0.0, min(1.0, args.qat_start_ratio))) if args.qat else None
+    if resume_ckpt is not None and resume_ckpt.get("qat_enabled", False):
+        if not args.qat_weight_only:
+            qat_quantize_activations = bool(resume_ckpt.get("qat_quantize_activations", True))
+            qat_mode_label = "Weight+Activation" if qat_quantize_activations else "Weight-only"
+        n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+        print(
+            f"[QAT] Restored {qat_mode_label} STE QAT on {n_qat} Linear layers "
+            f"(step={global_step}, lr={scheduler.get_last_lr()[0]:.2e})."
+        )
+    elif args.qat:
+        assert qat_start_step is not None
+        if qat_start_step == 0 or global_step >= qat_start_step:
+            n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+            print(
+                f"[QAT] Activated {qat_mode_label} STE QAT on {n_qat} Linear layers "
+                f"(step={global_step}/{total_steps}, lr={scheduler.get_last_lr()[0]:.2e})."
+            )
+        else:
+            print(
+                f"[QAT] Scheduled delayed {qat_mode_label} STE QAT at step "
+                f"{qat_start_step}/{total_steps} (qat_start_ratio={args.qat_start_ratio:.2f})."
+            )
+
     # 7. Training Loop
     ctc_loss_fn = nn.CTCLoss(blank=cfg.pad_id, zero_infinity=True)
     save_dir = Path(args.save_dir) if args.save_dir else None
@@ -733,6 +776,14 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
 
         for micro_idx, batch in enumerate(train_loader, start=1):
+            if args.qat and not model.qat_enabled and qat_start_step is not None and global_step >= qat_start_step:
+                n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+                lr_now = scheduler.get_last_lr()[0]
+                print(
+                    f"[QAT] Activated {qat_mode_label} STE QAT at step {global_step}/{total_steps} "
+                    f"(lr={lr_now:.2e}) on {n_qat} Linear layers."
+                )
+
             loss, metrics = compute_batch_loss(
                 model=model,
                 batch=batch,

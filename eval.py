@@ -9,7 +9,7 @@ Features:
      - `--spm_model <path.model>`: Loads SentencePiece `.model`, or automatically falls
        back to `ByteLevelTokenizer` (vocab=260, zero external dependencies).
      - `--shortlist <path.json>`: Optional lexical shortlist JSON exported by
-       `shortlist_and_quant.py` to accelerate `ssru` decoding.
+       `shortlist_and_quant.py` to accelerate `ssru`, `ctc`, and `ctc_refine` decoding.
      - `--int8`: CPU dynamic INT8 quantization (`torch.ao.quantization.quantize_dynamic`).
   2. Evaluation Datasets:
      - `--input_tsv <path>`: Two-column `src\\ttgt` TSV evaluation file.
@@ -208,7 +208,8 @@ class LexicalShortlist:
         meta: Optional[Dict[str, Any]] = None,
     ):
         self.vocab_size = int(vocab_size)
-        self.special_ids = sorted(set(int(i) for i in special_ids))
+        # Always include pad_id=0 (also CTC blank_id) in reserved special tokens
+        self.special_ids = sorted(set(int(i) for i in special_ids) | {0})
         self.global_top_ids = [int(i) for i in global_top_ids]
         self.table = {int(k): [int(t) for t in v] for k, v in table.items()}
         self.meta = meta or {}
@@ -264,34 +265,11 @@ class LexicalShortlist:
 # 4. Model Loading, EMA Restoration, QAT Unwrapping & Dynamic INT8 Quantization
 # ---------------------------------------------------------------------------
 
-def unwrap_qat_linears(module: nn.Module) -> int:
-    """
-    Replace `QATLinear` wrappers with plain `nn.Linear` while preserving exact
-    Parameter references (keeps tied embeddings intact) so `quantize_dynamic`
-    can quantize every linear layer cleanly.
-    """
-    count = 0
-    for name, child in list(module.named_children()):
-        if isinstance(child, QATLinear):
-            plain = nn.Linear.__new__(nn.Linear)
-            nn.Module.__init__(plain)
-            plain.in_features = child.in_features
-            plain.out_features = child.out_features
-            plain.weight = child.weight
-            plain.bias = child.bias
-            setattr(module, name, plain)
-            count += 1
-        else:
-            count += unwrap_qat_linears(child)
-    return count
-
-
 def quantize_model_dynamic_int8(model: DeepThinNMT) -> DeepThinNMT:
-    """Apply CPU dynamic INT8 quantization to all Linear layers."""
+    """Apply CPU dynamic INT8 quantization to all Linear layers after unwrapping any QATLinear wrappers."""
     model_cpu = model.to("cpu").eval()
-    if getattr(model_cpu, "qat_enabled", False):
-        n_unwrapped = unwrap_qat_linears(model_cpu)
-        model_cpu.qat_enabled = False
+    n_unwrapped = model_cpu.unwrap_qat()
+    if n_unwrapped > 0:
         print(f"[INT8] Unwrapped {n_unwrapped} QATLinear layers before dynamic INT8 quantization.")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -335,8 +313,9 @@ def load_or_build_model(
         model = DeepThinNMT(cfg)
 
         qat_in_ckpt = bool(ckpt.get("qat_enabled", False))
+        qat_act_in_ckpt = bool(ckpt.get("qat_quantize_activations", True))
         if qat_in_ckpt:
-            model.enable_qat(True)
+            model.enable_qat(True, quantize_activations=qat_act_in_ckpt)
 
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
 
@@ -802,9 +781,6 @@ def run_evaluation(
     cfg = model.cfg
     eval_device = torch.device("cpu") if next(iter(model.parameters()), torch.empty(0)).device.type == "cpu" else device
 
-    if shortlist is not None and cfg.decoder_type != "ssru":
-        print(f"[Shortlist] Notice: loaded shortlist is only used by `ssru` decoder (current: `{cfg.decoder_type}`).")
-
     # Pre-encode source sentences (keeps tokenization overhead clear from model timing,
     # while checking vocab compatibility once up front).
     encoded_srcs: List[List[int]] = []
@@ -822,7 +798,7 @@ def run_evaluation(
         )
 
     def _get_shortlist_tensor(src_ids: List[int]) -> Optional[torch.Tensor]:
-        if shortlist is None or cfg.decoder_type != "ssru":
+        if shortlist is None:
             return None
         sl_ids = shortlist.build_sentence_shortlist(
             src_ids,
@@ -967,7 +943,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint", type=str, default=None, help="Path to train.py checkpoint (.pt)")
     p.add_argument("--use_ema", action="store_true", help="Load EMA shadow weights from checkpoint if present")
     p.add_argument("--spm_model", type=str, default=None, help="Optional SentencePiece .model path")
-    p.add_argument("--shortlist", type=str, default=None, help="Optional lexical shortlist JSON for SSRU decoding")
+    p.add_argument("--shortlist", type=str, default=None, help="Optional lexical shortlist JSON for SSRU/CTC/CTC-Refine decoding")
     p.add_argument("--shortlist_max_size", type=int, default=None, help="Optional cap on per-sentence shortlist size")
     p.add_argument("--int8", action="store_true", help="Apply CPU dynamic INT8 quantization before evaluation")
 

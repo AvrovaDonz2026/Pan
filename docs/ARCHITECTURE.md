@@ -237,3 +237,46 @@ flowchart LR
 
 1. **零成本/低预算启动（T4 + `GLM-5.3-Flash` API）**：在免费 T4 实例上运行 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low --batch_sentences 12 --concurrency 12 --output_jsonl ckpt.jsonl --resume`，将 2M 源句分片增量落盘；完成后原地用 T4 跑 `train.py --fp16` 验证 `1L-SSRU` 与 `1-Step CTC` 基线。
 2. **中规模量产（L4 + 本地 `Gemma 4` / `GLM-5.3-Flash` + Hybrid QE）**：在 L4 上用 vLLM 托管 `Gemma 4 12B/26B`（或结合 `GLM-5.3-Flash` 做双教师候选池），开启 `--scorer hybrid --comet_gpus 1` 产出高纯度语料，再直接切换 L4 `--bf16` 完成完整训练与 QAT 定型。
+
+---
+
+## 5. 词表规模选型与实测基准（Vocabulary Sizing & CPU INT8 Benchmark）
+
+> **核心结论**：在端侧 20 MB 体积上限、Colab T4 显存与中低资源蒸馏语料稀疏度三重约束下，**Phase 2 A/B 淘汰赛锁定 `16k` 词表**，**生产部署甜蜜点为 `16k–32k`**。引入句级词法 Shortlist（`k=256`，强制包含 `blank_id=0`）后，`2-Step CTC-Refine` 的双步 `lm_head` 开销可压降约 **10×–18×**，使 `32k`（`15.76 MB`、`7.45 ms/sent`）成为延迟与体积的帕累托最优工作点。
+
+### 5.1 基准测试环境与配置
+
+- **硬件与运行时**：Intel Xeon Platinum 8481C（`2` 逻辑核，`threads=2`）、PyTorch `2.15.0+cpu`、动态 INT8（对 `nn.Linear` 执行 `quantize_dynamic`）。
+- **模型拓扑**：`10L Enc + 1L Dec`（`ctc_refine` 额外包含 `1L Refine`），`d_model=256, n_heads=8, d_ff=512, ctc_upsample=2`。
+- **评测口径**：`batch=1`，`10` 次 Warmup + `40` 次计时；按词表 Fertility 折算单句长度（`16k: 24`、`32k: 21`、`64k: 19`、`128k: 18`）。
+
+### 5.2 Fertility 折算单句延迟与模型体积实测表
+
+| 词表规模 (句长) | INT8 体积 (`ssru`/`ctc`) | `ctc_refine` 体积 / 备注 | INT4-Embed 理论体积 | `SSRU (k=128)` | `1-Step CTC (Full)` | `2-Step CTC-Refine (Full)` | `2-Step CTC-Refine (Shortlist k=256)` |
+| :---: | :---: | :--- | :---: | :---: | :---: | :--- | :--- |
+| **`16k` (24)** | `11.01 MB` | `11.76 MB` | `9.01 MB` | `13.75 ms` | `7.71 ms` | `9.54 ms` (`lm1+2=2.51 ms`) | **`7.74 ms`** (`lm1+2=0.26 ms`, `129.2 sent/s`) |
+| **`32k` (21)** | `15.01 MB` | `15.76 MB` | `11.01 MB` | `12.15 ms` | `8.34 ms` | `11.17 ms` (`lm1+2=4.31 ms`) | **`7.45 ms`** (`lm1+2=0.24 ms`, `134.3 sent/s`) |
+| **`64k` (19)** | `23.01 MB` | `23.76 MB`（突破 20 MB 上限） | `15.01 MB` | `11.77 ms` | `10.32 ms` | `14.72 ms` (`lm1+2=7.80 ms`) | **`7.19 ms`** (`lm1+2=0.23 ms`) |
+| **`128k` (18)** | `39.01 MB` | `39.76 MB`（Embedding 占 82%） | — | `11.68 ms` | `17.58 ms` | `24.88 ms` (`lm1+2=17.20 ms`) | **`7.06 ms`** (`lm1+2=0.22 ms`) |
+
+### 5.3 关键工程结论与训练端约束
+
+1. **全词表 `lm_head` 的 L2/L3 缓存悬崖**：未启用 Shortlist 时，`ctc` 与 `ctc_refine` 在大词表下会触发严重的 L2/L3 缓存抖动。在 `128k` 词表、固定长度 `24→48` 条件下，`1-Step CTC` 延迟飙升至 `36.50 ms`，`2-Step CTC-Refine` 飙升至 `54.96 ms`（其中 `lm1+2=42.55 ms`），缓存驱逐甚至拖慢了 Encoder 本身（从 `5.5 ms` 退化至 `10.41 ms`）。
+2. **句级词法 Shortlist 彻底解除输出层瓶颈**：为 `ctc` 与 `ctc_refine` 启用句级词法 Shortlist（`k=256`，并强制纳入 `blank_id=0`）后，`2-Step CTC-Refine` 的双步 `lm1+2` 耗时降低约 **10×–18×**（`16k` 下由 `2.51 ms` 降至 `0.26 ms`；`32k` 下由 `4.31 ms` 降至 `0.24 ms`），使 `32k`（`15.76 MB`、`7.45 ms/sent`）成为端侧综合帕累托甜蜜点。
+3. **训练端显存与语料稀疏度约束**：
+   - **Colab 16 GB T4 显存预算**：`ctc_refine` 训练需同时驻留双步 FP32 Logits、`log_softmax` 与梯度，在 `Batch=32, T_src=64` 下仅输出层激活与梯度即占用：`16k = 1.25 GB`、`32k = 2.50 GB`、`64k = 5.00 GB`、`128k = 10.00 GB`、`256k = 20.00 GB`（直接 OOM）。
+   - **Zipf 长尾稀疏性**：在 `100k–3M` 句级蒸馏语料规模下，`64k+` 词表会产生大量训练不充分的长尾 Token，损害窄宽度模型的嵌入质量。
+4. **最终选型决策**：**Phase 2 A/B 淘汰赛锁定 `16k` 词表**；生产部署甜蜜点为 **`16k–32k`**。除非语料规模扩展至 **50M+ 双语/多语言语料** 并配套 **INT4-Embed** 压缩，否则**不要使用 `64k / 128k / 256k`** 词表。
+
+### 5.4 本地 CPU PoC 工程验证与决策（PoC 1–3）
+
+以下三项工程决策均来自本地 CPU PoC 实测（含 1,500 步高收敛验证），作为 Phase 2 训练与部署默认配置：
+
+1. **Shortlist `k` 拐点（`poc_shortlist_curve.py`）**：`k=128` 时 OOV 高达 `7.58%–8.77%`；推荐默认 **`k=512`**（`16k` 召回 `97.71%`、端到端 `10.06 ms/sent` / `1.25×`；`32k` 召回 `96.44%`、端到端 `9.51 ms/sent` / `1.41×`，查表开销仅 `0.093–0.097 ms/sent`），`32k` 可视情况放宽到 `512–1024`（`9.86 ms/sent`）。
+2. **Step 2 反馈机制（`poc_refine_feedback.py` & `poc_refine_feedback_long.py`）**：采用 **`B-det`（`ctc_refine_topk=4` 软概率加权 + `logits1.detach()`）**。
+   - 早期短程验证（`poc_refine_feedback.py`）：对比硬 `argmax` 基线，验证集 L2 CTC Loss 从 `1.2655` 降至 `1.2247`、`1-WER` `65.90% → 66.63%`、相邻重复词率下降 `31%`（`0.869% → 0.600%`）、长度 MAE `0.417 → 0.275`，满血 INT8 仅增加 `+0.104 ms/sent`（`0` 新增参数）。
+   - **1,500 步高收敛反馈对比（`poc_refine_feedback_long.py`）**：`B-det`（Top-4 软反馈 + `detach`）在余弦退火后断层胜出，验证集 Exact Match 达 **`53.25%`**（比硬 `argmax` `A` `37.25%` 高 **`+16.00 pp`**，比置信度门控 `C` `43.75%` 高 **`+9.50 pp`**），`1 - WER` 达 **`95.72%`**（`+2.50 pp` vs `A` / `+2.67 pp` vs `C`），L2 CTC 降至 **`0.1850`**（vs `0.2512` / `0.2507`）。
+3. **INT8 量化策略（`poc_qat_gap.py` & `poc_qat_gap_long.py`）**：
+   - 早期短程（`poc_qat_gap.py`）因权重与激活尚未放大，纯 FP32 + PTQ 仅掉 `-0.10 pp` `1-WER`（`S2 Top-1` 一致率 `99.19%`），但纯权重 QAT 未覆盖激活漂移。
+   - **1,500 步高收敛量化对比（`poc_qat_gap_long.py`）**：随收敛推进，权重 `Max|W|` 翻倍（`2.00×`）、线性输入激活峰值增长 `1.48×–1.97×`（`encoder_layers` `Peak/RMS` 达 `99.43×`），全词表 PTQ Dynamic INT8 出现 **`-2.25 pp`** Exact Match 掉分（`53.25% → 51.00%`）；在最后 **15% 低 LR 尾巴（`--qat --qat_start_ratio 0.85`）** 开启 **权重 per-channel + 激活 per-tensor `quint8` STE QAT** 后，全词表 INT8 升至 `52.50%` EM（`+1.50 pp` vs PTQ）、Shortlist INT8 升至 **`59.00%` EM / `96.40%` `1-WER` / `99.73%` `S2 Top-1`**（比 PTQ 与纯 FP32 基线均高 `+1.50 pp`）。
+   - **最终 Phase 2 量化建议**：默认启用 **`--qat --qat_start_ratio 0.85`**（末段 15% 低 LR 权重+激活 STE QAT）+ `unwrap_qat()` 导出 Dynamic INT8 + `k=512` Shortlist。

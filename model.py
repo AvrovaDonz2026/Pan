@@ -7,12 +7,12 @@ Target profile: 10-20 MB INT8 footprint, >1,000 tok/s batch=1 on 4-core CPU.
 Features:
   - Deep & Thin Encoder: Pre-RMSNorm + RoPE + SwiGLU + DeepNorm residual scaling.
   - Optional cross-layer weight sharing (`share_enc_layers=True`: every 2 encoder layers share weights).
-  - Three switchable decoders:
+  - Three switchable decoders (all supporting sentence-level lexical shortlists during greedy inference):
       * `ssru`       : 1-2L SSRU + Cross-Attention (inference supports cached Encoder K/V + lexical shortlist).
-      * `ctc`        : 1-step parallel CTC decoder (linear upsampling + lightweight bidirectional layers).
+      * `ctc`        : 1-step parallel CTC decoder (linear upsampling + lightweight bidirectional layers + lexical shortlist).
       * `ctc_refine` : 2-step iterative refinement decoder (Step 1 CTC draft embedding feedback + Step 2
-                       lightweight bidirectional refinement layers; joint CTC + Refine CTC training).
-  - Built-in lightweight QAT (per-channel symmetric INT8 weight fake-quantization with STE via `enable_qat()`).
+                       lightweight bidirectional refinement layers + lexical shortlist; joint CTC + Refine CTC training).
+  - Built-in lightweight QAT (per-channel symmetric INT8 weight + dynamic per-tensor quint8 activation STE via `enable_qat()`, with `unwrap_qat()` for clean Dynamic INT8 export).
   - Tied-embedding safe initialization (`std=0.02`, `pad_id` zeroed).
 """
 
@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 
 # ---------------------------------------------------------------------------
-# 1. Lightweight Per-Channel INT8 QAT (Fake Quantization with STE)
+# 1. Lightweight Weight + Activation INT8/quint8 QAT (Fake Quantization with STE)
 # ---------------------------------------------------------------------------
 
 def fake_quant_per_channel_int8(weight: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -44,11 +44,25 @@ def fake_quant_per_channel_int8(weight: torch.Tensor, eps: float = 1e-8) -> torc
     return weight + (w_q - weight).detach()
 
 
+def fake_quant_per_tensor_quint8(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """
+    Dynamic per-tensor asymmetric quint8 [0, 255] activation fake quantization with STE,
+    matching PyTorch `quantize_dynamic` linear input quantization.
+    """
+    x_min = x.detach().amin()
+    x_max = x.detach().amax()
+    scale = ((x_max - x_min) / 255.0).clamp(min=eps)
+    zp = torch.clamp(torch.round(-x_min / scale), 0.0, 255.0)
+    x_q = (torch.clamp(torch.round(x / scale + zp), 0.0, 255.0) - zp) * scale
+    return x + (x_q - x).detach()
+
+
 class QATLinear(nn.Linear):
     """
     Drop-in subclass of `nn.Linear` that preserves exact `state_dict` keys (`weight`, `bias`)
     and Parameter identity (crucial for tied embeddings), while applying per-channel INT8
-    fake quantization on weights when `qat_enabled` is True.
+    weight fake quantization and optional dynamic per-tensor quint8 activation fake
+    quantization when `qat_enabled` is True.
     """
 
     def __init__(
@@ -57,14 +71,21 @@ class QATLinear(nn.Linear):
         out_features: int,
         bias: bool = True,
         qat_enabled: bool = True,
+        quantize_activations: bool = True,
         device=None,
         dtype=None,
     ):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         self.qat_enabled = qat_enabled
+        self.quantize_activations = quantize_activations
 
     @classmethod
-    def from_linear(cls, linear: nn.Linear, qat_enabled: bool = True) -> "QATLinear":
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        qat_enabled: bool = True,
+        quantize_activations: bool = True,
+    ) -> "QATLinear":
         qat_mod = cls.__new__(cls)
         nn.Module.__init__(qat_mod)
         qat_mod.in_features = linear.in_features
@@ -73,31 +94,67 @@ class QATLinear(nn.Linear):
         qat_mod.weight = linear.weight
         qat_mod.bias = linear.bias
         qat_mod.qat_enabled = qat_enabled
+        qat_mod.quantize_activations = quantize_activations
         return qat_mod
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
+        x = fake_quant_per_tensor_quint8(input) if (self.qat_enabled and self.quantize_activations) else input
         w = fake_quant_per_channel_int8(self.weight) if self.qat_enabled else self.weight
-        return F.linear(input, w, self.bias)
+        return F.linear(x, w, self.bias)
 
     def extra_repr(self) -> str:
-        return f"{super().extra_repr()}, qat_enabled={self.qat_enabled}"
+        return (
+            f"{super().extra_repr()}, qat_enabled={self.qat_enabled}, "
+            f"quantize_activations={self.quantize_activations}"
+        )
 
 
-def set_module_qat(module: nn.Module, enabled: bool = True) -> int:
+def set_module_qat(module: nn.Module, enabled: bool = True, quantize_activations: bool = True) -> int:
     """
     Recursively wrap `nn.Linear` submodules with `QATLinear` (if not already wrapped)
-    and toggle `qat_enabled`. Returns the number of affected linear layers.
+    and toggle `qat_enabled` and `quantize_activations`. Returns the number of affected linear layers.
     """
     count = 0
     for name, child in list(module.named_children()):
         if isinstance(child, QATLinear):
             child.qat_enabled = enabled
+            child.quantize_activations = quantize_activations
             count += 1
         elif isinstance(child, nn.Linear):
-            setattr(module, name, QATLinear.from_linear(child, qat_enabled=enabled))
+            setattr(
+                module,
+                name,
+                QATLinear.from_linear(
+                    child,
+                    qat_enabled=enabled,
+                    quantize_activations=quantize_activations,
+                ),
+            )
             count += 1
         else:
-            count += set_module_qat(child, enabled=enabled)
+            count += set_module_qat(child, enabled=enabled, quantize_activations=quantize_activations)
+    return count
+
+
+def unwrap_qat_modules(module: nn.Module) -> int:
+    """
+    Recursively replace `QATLinear` submodules back with plain `nn.Linear`,
+    preserving exact `weight`/`bias` Parameter object identity (keeps tied weights intact).
+    Returns the number of unwrapped layers.
+    """
+    count = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, QATLinear):
+            plain = nn.Linear.__new__(nn.Linear)
+            nn.Module.__init__(plain)
+            plain.in_features = child.in_features
+            plain.out_features = child.out_features
+            plain.weight = child.weight
+            plain.bias = child.bias
+            setattr(module, name, plain)
+            count += 1
+        else:
+            count += unwrap_qat_modules(child)
     return count
 
 
@@ -311,6 +368,7 @@ class NMTConfig:
     share_enc_layers: bool = False  # Share weights every 2 encoder layers
     ctc_upsample: int = 2
     ctc_refine_layers: int = 1  # Step-2 refinement bidirectional layer count for "ctc_refine"
+    ctc_refine_topk: int = 4  # Top-k soft probability feedback for "ctc_refine" (1 = hard argmax)
     max_len: int = 256
     dropout: float = 0.05
     pad_id: int = 0  # Also CTC blank_id for "ctc" / "ctc_refine"
@@ -328,6 +386,8 @@ class NMTConfig:
             raise ValueError("enc_layers and dec_layers must be >= 1")
         if self.ctc_upsample < 1:
             raise ValueError("ctc_upsample must be >= 1")
+        if self.ctc_refine_topk < 1:
+            raise ValueError("ctc_refine_topk must be >= 1")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -344,6 +404,7 @@ class DeepThinNMT(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.qat_enabled = False
+        self.qat_quantize_activations = True
 
         # Tied-embedding safe initialization (keeps initial logits O(1))
         self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model, padding_idx=cfg.pad_id)
@@ -401,12 +462,20 @@ class DeepThinNMT(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
-    def enable_qat(self, enabled: bool = True) -> int:
-        """Enable or disable per-channel INT8 fake quantization (STE) on all Linear layers."""
-        n_layers = set_module_qat(self, enabled=enabled)
+    def enable_qat(self, enabled: bool = True, quantize_activations: bool = True) -> int:
+        """Enable or disable Weight + Activation INT8/quint8 fake quantization (STE) on all Linear layers."""
+        n_layers = set_module_qat(self, enabled=enabled, quantize_activations=quantize_activations)
         # Re-verify tied embedding pointer remains intact
         assert self.lm_head.weight is self.embed.weight, "Weight tying broken after QAT wrapping!"
         self.qat_enabled = enabled
+        self.qat_quantize_activations = quantize_activations
+        return n_layers
+
+    def unwrap_qat(self) -> int:
+        """Replace all `QATLinear` wrappers with plain `nn.Linear`, preserving tied weights."""
+        n_layers = unwrap_qat_modules(self)
+        assert self.lm_head.weight is self.embed.weight, "Weight tying broken after QAT unwrapping!"
+        self.qat_enabled = False
         return n_layers
 
     def _get_rope(self, seq_len: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -445,11 +514,11 @@ class DeepThinNMT(nn.Module):
             x, _ = layer(x, enc_out, src_mask=src_mask)
         return self.lm_head(self.dec_norm(x))
 
-    def _ctc_step1(
+    def _ctc_step1_hidden(
         self,
         enc_out: torch.Tensor,
         src_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         b, t, d = enc_out.shape
         up = self.ctc_upsample_proj(enc_out).view(b, t * self.cfg.ctc_upsample, d)
         up_mask = None
@@ -459,6 +528,14 @@ class DeepThinNMT(nn.Module):
         for layer in self.ctc_layers:
             up = layer(up, src_mask=up_mask, rope=rope)
         h1 = self.dec_norm(up)
+        return h1, up_mask
+
+    def _ctc_step1(
+        self,
+        enc_out: torch.Tensor,
+        src_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        h1, up_mask = self._ctc_step1_hidden(enc_out, src_mask=src_mask)
         logits1 = self.lm_head(h1)
         return h1, logits1, up_mask
 
@@ -470,6 +547,29 @@ class DeepThinNMT(nn.Module):
         enc_out = self.encode(src_ids, src_mask=src_mask)
         _, logits1, _ = self._ctc_step1(enc_out, src_mask=src_mask)
         return logits1
+
+    def _ctc_refine_feedback_emb(
+        self,
+        logits1: torch.Tensor,
+        shortlist_w: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Compute Step-1 -> Step-2 feedback embeddings (Variant B-det: Top-k soft probability
+        weighted embedding feedback with detached Step-1 logits).
+
+        Detaching `logits1` prevents Step-2 gradients from corrupting Step-1 CTC alignment.
+        When `shortlist_w` is provided, gathers directly from the cache-hot shortlist weights.
+        """
+        logits = logits1.detach()
+        k = min(self.cfg.ctc_refine_topk, logits.size(-1))
+        if k == 1:
+            idx = logits.argmax(dim=-1)
+            return F.embedding(idx, shortlist_w) if shortlist_w is not None else self.embed(idx)
+
+        top_vals, top_idx = torch.topk(logits, k=k, dim=-1)
+        probs = F.softmax(top_vals, dim=-1)
+        embs = F.embedding(top_idx, shortlist_w) if shortlist_w is not None else self.embed(top_idx)
+        return (probs.unsqueeze(-1) * embs).sum(dim=-2).to(embs.dtype)
 
     def forward_ctc_refine(
         self,
@@ -483,9 +583,8 @@ class DeepThinNMT(nn.Module):
         enc_out = self.encode(src_ids, src_mask=src_mask)
         h1, logits1, up_mask = self._ctc_step1(enc_out, src_mask=src_mask)
 
-        # Step 1 discrete draft feedback into Step 2 refinement
-        draft_ids = logits1.detach().argmax(dim=-1)
-        draft_emb = self.embed(draft_ids)
+        # Step 1 detached Top-k soft probability feedback into Step 2 refinement
+        draft_emb = self._ctc_refine_feedback_emb(logits1)
         h2 = self.refine_fuse(torch.cat([h1, draft_emb], dim=-1))
 
         rope = self._get_rope(h2.size(1), h2.device)
@@ -520,6 +619,29 @@ class DeepThinNMT(nn.Module):
             prev = tok
         return collapsed
 
+    def _prepare_shortlist(
+        self,
+        shortlist_ids: Optional[torch.Tensor],
+        ensure_blank: bool = False,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        Prepare sentence-level lexical shortlist token IDs and gathered tied output weights.
+        When `ensure_blank=True` (for `ctc` and `ctc_refine`), prepends `self.cfg.pad_id`
+        (the CTC blank ID) if it is absent so CTC can always emit blanks.
+        """
+        if shortlist_ids is None:
+            return None, None
+        sl_ids = shortlist_ids.reshape(-1).to(device=self.embed.weight.device, dtype=torch.long)
+        if ensure_blank:
+            blank_id = int(self.cfg.pad_id)
+            if not bool((sl_ids == blank_id).any().item()):
+                blank_t = torch.tensor([blank_id], device=sl_ids.device, dtype=sl_ids.dtype)
+                sl_ids = torch.cat([blank_t, sl_ids], dim=0)
+        sl_w = self.embed.weight.index_select(0, sl_ids)
+        if self.qat_enabled:
+            sl_w = fake_quant_per_channel_int8(sl_w)
+        return sl_ids, sl_w
+
     @torch.inference_mode()
     def translate_ssru_greedy(
         self,
@@ -538,20 +660,16 @@ class DeepThinNMT(nn.Module):
         cur = torch.tensor([[self.cfg.bos_id]], device=src_ids.device, dtype=torch.long)
         out_tokens: List[int] = []
 
-        shortlist_w = None
-        if shortlist_ids is not None:
-            shortlist_w = self.embed.weight.index_select(0, shortlist_ids)
-            if self.qat_enabled:
-                shortlist_w = fake_quant_per_channel_int8(shortlist_w)
+        sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=False)
 
         for _ in range(max_new_tokens):
             x = self.embed(cur)
             for i, layer in enumerate(self.decoder_layers):
                 x, states[i] = layer(x, enc_out, src_mask=None, ssru_state=states[i], cached_kv=cached_kvs[i])
             h = self.dec_norm(x)[:, 0]  # [1, D]
-            if shortlist_w is not None and shortlist_ids is not None:
-                logits = F.linear(h, shortlist_w)
-                next_id = int(shortlist_ids[logits.argmax(dim=-1).item()].item())
+            if sl_w is not None and sl_ids is not None:
+                logits = F.linear(h, sl_w)
+                next_id = int(sl_ids[logits.argmax(dim=-1).item()].item())
             else:
                 logits = self.lm_head(h)
                 next_id = int(logits.argmax(dim=-1).item())
@@ -564,36 +682,61 @@ class DeepThinNMT(nn.Module):
         return out_tokens, t_enc, t_dec
 
     @torch.inference_mode()
-    def translate_ctc_greedy(self, src_ids: torch.Tensor) -> Tuple[List[int], float, float]:
-        """Batch=1 1-step parallel CTC decoding."""
+    def translate_ctc_greedy(
+        self,
+        src_ids: torch.Tensor,
+        shortlist_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[int], float, float]:
+        """Batch=1 1-step parallel CTC decoding with optional sentence-level lexical shortlist."""
         t0 = time.perf_counter()
         enc_out = self.encode(src_ids, src_mask=None)
         t_enc = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        _, logits, _ = self._ctc_step1(enc_out, src_mask=None)
-        raw_ids = logits.argmax(dim=-1)[0].tolist()
+        sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=True)
+        h1, _ = self._ctc_step1_hidden(enc_out, src_mask=None)
+        if sl_w is not None and sl_ids is not None:
+            logits = F.linear(h1, sl_w)
+            raw_ids = sl_ids[logits.argmax(dim=-1)[0]].tolist()
+        else:
+            logits = self.lm_head(h1)
+            raw_ids = logits.argmax(dim=-1)[0].tolist()
         collapsed = self.ctc_collapse(raw_ids, blank_id=self.cfg.pad_id)
         t_dec = time.perf_counter() - t1
         return collapsed, t_enc, t_dec
 
     @torch.inference_mode()
-    def translate_ctc_refine_greedy(self, src_ids: torch.Tensor) -> Tuple[List[int], float, float]:
-        """Batch=1 2-step parallel CTC + refinement decoding."""
+    def translate_ctc_refine_greedy(
+        self,
+        src_ids: torch.Tensor,
+        shortlist_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[List[int], float, float]:
+        """Batch=1 2-step parallel CTC + refinement decoding with optional sentence-level lexical shortlist."""
         t0 = time.perf_counter()
         enc_out = self.encode(src_ids, src_mask=None)
         t_enc = time.perf_counter() - t0
 
         t1 = time.perf_counter()
-        h1, logits1, _ = self._ctc_step1(enc_out, src_mask=None)
-        draft_ids = logits1.argmax(dim=-1)
-        draft_emb = self.embed(draft_ids)
+        sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=True)
+        h1, _ = self._ctc_step1_hidden(enc_out, src_mask=None)
+        if sl_w is not None and sl_ids is not None:
+            logits1 = F.linear(h1, sl_w)
+            draft_emb = self._ctc_refine_feedback_emb(logits1, shortlist_w=sl_w)
+        else:
+            logits1 = self.lm_head(h1)
+            draft_emb = self._ctc_refine_feedback_emb(logits1)
         h2 = self.refine_fuse(torch.cat([h1, draft_emb], dim=-1))
         rope = self._get_rope(h2.size(1), h2.device)
         for layer in self.refine_layers:
             h2 = layer(h2, src_mask=None, rope=rope)
-        logits2 = self.lm_head(self.refine_norm(h2))
-        raw_ids = logits2.argmax(dim=-1)[0].tolist()
+
+        h2_norm = self.refine_norm(h2)
+        if sl_w is not None and sl_ids is not None:
+            logits2 = F.linear(h2_norm, sl_w)
+            raw_ids = sl_ids[logits2.argmax(dim=-1)[0]].tolist()
+        else:
+            logits2 = self.lm_head(h2_norm)
+            raw_ids = logits2.argmax(dim=-1)[0].tolist()
         collapsed = self.ctc_collapse(raw_ids, blank_id=self.cfg.pad_id)
         t_dec = time.perf_counter() - t1
         return collapsed, t_enc, t_dec
@@ -608,9 +751,9 @@ class DeepThinNMT(nn.Module):
         if self.cfg.decoder_type == "ssru":
             return self.translate_ssru_greedy(src_ids, max_new_tokens=max_new_tokens, shortlist_ids=shortlist_ids)
         if self.cfg.decoder_type == "ctc":
-            return self.translate_ctc_greedy(src_ids)
+            return self.translate_ctc_greedy(src_ids, shortlist_ids=shortlist_ids)
         if self.cfg.decoder_type == "ctc_refine":
-            return self.translate_ctc_refine_greedy(src_ids)
+            return self.translate_ctc_refine_greedy(src_ids, shortlist_ids=shortlist_ids)
         raise ValueError(f"Unsupported decoder_type: {self.cfg.decoder_type}")
 
 
