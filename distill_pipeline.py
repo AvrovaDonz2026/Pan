@@ -30,6 +30,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -160,6 +161,147 @@ def _has_consecutive_ngram_loop(units: Sequence[str], min_n: int = 2, max_n: int
     return False
 
 
+
+
+# ---------------------------------------------------------------------------
+# 2b. Q12 Entity / Number / Currency / URL / Placeholder Fidelity & Decontam
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER_RE = re.compile(
+    r"(?:%(?:[-+0 #]*\d*(?:\.\d+)?[sdifuxXeEgG])"
+    r"|\{[A-Za-z_][A-Za-z0-9_]*\}"
+    r"|\{[0-9]+\}"
+    r"|&[A-Za-z])"
+)
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]，。；：！？]+", re.IGNORECASE)
+_CURRENCY_RE = re.compile(r"[$€¥£₹₩]")
+# Matches numbers including optional thousand commas and decimal parts
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_])")
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
+_CJK_CHAR_RE = re.compile(r"[一-鿿㐀-䶿]")
+
+
+def _normalize_number(raw: str) -> str:
+    return raw.replace(",", "")
+
+
+def extract_preservation_multisets(text: str) -> Dict[str, Counter]:
+    """Extract required literals (placeholders, URLs, currencies, numbers) as multisets."""
+    t = unicodedata.normalize("NFKC", text)
+    placeholders = Counter(_PLACEHOLDER_RE.findall(t))
+    urls = Counter(u.rstrip(".,;:!?") for u in _URL_RE.findall(t))
+    # Remove URLs before extracting numbers/currencies so URL IDs aren't double-counted as plain numbers
+    t_no_url = _URL_RE.sub(" ", t)
+    currencies = Counter(_CURRENCY_RE.findall(t_no_url))
+    numbers = Counter(_normalize_number(m) for m in _NUMBER_RE.findall(t_no_url))
+    return {
+        "placeholder": placeholders,
+        "url": urls,
+        "currency": currencies,
+        "number": numbers,
+    }
+
+
+def check_entity_preservation(
+    src: str,
+    tgt: str,
+    must_preserve: Optional[Sequence[str]] = None,
+) -> FilterResult:
+    """Q12: Verify multiset preservation of explicit tokens, placeholders, URLs, currencies, and numbers."""
+    if must_preserve:
+        tgt_norm = unicodedata.normalize("NFKC", tgt)
+        tgt_no_comma = tgt_norm.replace(",", "")
+        for item in must_preserve:
+            tok = unicodedata.normalize("NFKC", str(item)).strip()
+            if not tok:
+                continue
+            if tok not in tgt_norm and tok.replace(",", "") not in tgt_no_comma:
+                return FilterResult(False, "drop_q12_must_preserve_mismatch")
+
+    src_sets = extract_preservation_multisets(src)
+    tgt_sets = extract_preservation_multisets(tgt)
+
+    for key, reason in (
+        ("placeholder", "drop_q12_placeholder_mismatch"),
+        ("url", "drop_q12_url_mismatch"),
+        ("currency", "drop_q12_currency_mismatch"),
+        ("number", "drop_q12_number_mismatch"),
+    ):
+        for token, count in src_sets[key].items():
+            if tgt_sets[key].get(token, 0) < count:
+                return FilterResult(False, reason)
+
+    return FilterResult(True, None)
+
+
+class DecontamIndex:
+    """Fast 13-word (EN) / 20-CJK-char (ZH) n-gram decontamination index."""
+
+    def __init__(self, en_n: int = 13, zh_n: int = 20):
+        self.en_n = en_n
+        self.zh_n = zh_n
+        self.en_ngrams: set[tuple[str, ...]] = set()
+        self.zh_ngrams: set[str] = set()
+        self.loaded_files: List[str] = []
+
+    def add_text(self, text: str) -> None:
+        t = unicodedata.normalize("NFKC", text)
+        words = [w.lower() for w in _WORD_TOKEN_RE.findall(t)]
+        if len(words) >= self.en_n:
+            for i in range(len(words) - self.en_n + 1):
+                self.en_ngrams.add(tuple(words[i:i + self.en_n]))
+        cjk = "".join(_CJK_CHAR_RE.findall(t))
+        if len(cjk) >= self.zh_n:
+            for i in range(len(cjk) - self.zh_n + 1):
+                self.zh_ngrams.add(cjk[i:i + self.zh_n])
+
+    def load_file(self, path: Path) -> int:
+        if not path.exists():
+            raise FileNotFoundError(f"Decontam file not found: {path}")
+        count = 0
+        suffix = path.suffix.lower()
+        with path.open("r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                if suffix in (".jsonl", ".json"):
+                    obj = json.loads(line)
+                    for k in ("src", "source", "tgt", "target", "text"):
+                        v = obj.get(k)
+                        if v:
+                            self.add_text(str(v))
+                    count += 1
+                elif suffix == ".tsv":
+                    for part in line.split("\t")[:2]:
+                        if part.strip():
+                            self.add_text(part.strip())
+                    count += 1
+                else:
+                    self.add_text(line)
+                    count += 1
+        self.loaded_files.append(str(path))
+        return count
+
+    def is_contaminated(self, text: str) -> bool:
+        if not self.en_ngrams and not self.zh_ngrams:
+            return False
+        t = unicodedata.normalize("NFKC", text)
+        if self.en_ngrams:
+            words = [w.lower() for w in _WORD_TOKEN_RE.findall(t)]
+            if len(words) >= self.en_n:
+                for i in range(len(words) - self.en_n + 1):
+                    if tuple(words[i:i + self.en_n]) in self.en_ngrams:
+                        return True
+        if self.zh_ngrams:
+            cjk = "".join(_CJK_CHAR_RE.findall(t))
+            if len(cjk) >= self.zh_n:
+                for i in range(len(cjk) - self.zh_n + 1):
+                    if cjk[i:i + self.zh_n] in self.zh_ngrams:
+                        return True
+        return False
+
+
 @dataclass
 class FilterConfig:
     min_chars: int = 2
@@ -171,6 +313,7 @@ class FilterConfig:
     max_consecutive_repeats: int = 3
     check_exact_copy: bool = True
     strip_chatter: bool = True
+    check_must_preserve: bool = True
 
 
 class HeuristicFilter:
@@ -182,7 +325,7 @@ class HeuristicFilter:
     def clean(self, text: str) -> str:
         return strip_llm_chatter(text) if self.cfg.strip_chatter else normalize_text(text)
 
-    def check(self, src: str, tgt: str) -> FilterResult:
+    def check(self, src: str, tgt: str, must_preserve: Optional[Sequence[str]] = None) -> FilterResult:
         src_clean = normalize_text(src)
         tgt_clean = self.clean(tgt)
 
@@ -226,6 +369,12 @@ class HeuristicFilter:
             word_rep = _max_ngram_repeat_ratio(words, n=3)
             if word_rep > self.cfg.max_word_ngram_repeat_ratio:
                 return FilterResult(False, "high_word_ngram_repetition")
+
+        # 5. Q12 Entity / Number / Currency / URL / Placeholder multiset preservation
+        if self.cfg.check_must_preserve:
+            ent_res = check_entity_preservation(src_clean, tgt_clean, must_preserve=must_preserve)
+            if not ent_res.passed:
+                return ent_res
 
         return FilterResult(True, None)
 
@@ -842,6 +991,7 @@ class DistillationPipeline:
         min_score: float = 0.0,
         concurrency: int = 4,
         batch_sentences: int = 1,
+        decontam_index: Optional[DecontamIndex] = None,
     ):
         self.teacher = teacher
         self.cleaner = cleaner
@@ -850,18 +1000,33 @@ class DistillationPipeline:
         self.min_score = min_score
         self.concurrency = max(1, concurrency)
         self.batch_sentences = max(1, batch_sentences)
+        self.decontam_index = decontam_index
 
     def _score_and_wrap(self, sample: SourceSample, raw_candidates: Sequence[str]) -> DistillRecord:
         clean_candidates: List[str] = []
         rejected_reasons: List[str] = []
 
+        raw_must = None
+        if isinstance(sample.meta, dict):
+            m = sample.meta.get("meta")
+            if isinstance(m, dict) and isinstance(m.get("must_preserve"), (list, tuple)):
+                raw_must = m.get("must_preserve")
+            elif isinstance(sample.meta.get("must_preserve"), (list, tuple)):
+                raw_must = sample.meta.get("must_preserve")
+
         for raw in raw_candidates:
             cleaned = self.cleaner.clean(raw)
-            res = self.cleaner.check(sample.src, cleaned)
-            if res.passed:
-                clean_candidates.append(cleaned)
-            else:
+            res = self.cleaner.check(sample.src, cleaned, must_preserve=raw_must)
+            if not res.passed:
                 rejected_reasons.append(res.reason or "unknown")
+                continue
+            if self.decontam_index is not None and (
+                self.decontam_index.is_contaminated(sample.src)
+                or self.decontam_index.is_contaminated(cleaned)
+            ):
+                rejected_reasons.append("drop_q12_decontam")
+                continue
+            clean_candidates.append(cleaned)
 
         if not clean_candidates:
             return DistillRecord(
@@ -1042,6 +1207,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--comet_gpus", type=int, default=0)
     p.add_argument("--qe_weight", type=float, default=0.6)
     p.add_argument("--min_score", type=float, default=0.0)
+    p.add_argument("--check_must_preserve", action="store_true", default=True, help="Q12: enforce multiset preservation of placeholders/URLs/currencies/numbers")
+    p.add_argument("--allow_entity_mismatch", action="store_true", help="Disable Q12 entity/number/placeholder preservation check")
+    p.add_argument("--decontam_files", type=Path, nargs="*", default=[], help="Q12: held-out eval TSV/TXT/JSONL files for 13-word/20-CJK-char decontamination")
+    p.add_argument("--report_json", type=Path, default=None, help="Optional JSON audit report path for Q06-Q12 metrics")
     return p.parse_args(argv)
 
 
@@ -1074,8 +1243,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         mode_label = f"LIVE API ({args.api_base} | model={args.model})"
 
+    decontam_index: Optional[DecontamIndex] = None
+    if args.decontam_files:
+        decontam_index = DecontamIndex()
+        for df in args.decontam_files:
+            decontam_index.load_file(df)
+
+    check_preserve = bool(args.check_must_preserve and not args.allow_entity_mismatch)
     cleaner = HeuristicFilter(
-        FilterConfig(min_len_ratio=args.min_len_ratio, max_len_ratio=args.max_len_ratio)
+        FilterConfig(
+            min_len_ratio=args.min_len_ratio,
+            max_len_ratio=args.max_len_ratio,
+            check_must_preserve=check_preserve,
+        )
     )
     reranker = build_reranker(args)
 
@@ -1087,6 +1267,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_score=args.min_score,
         concurrency=args.concurrency,
         batch_sentences=args.batch_sentences,
+        decontam_index=decontam_index,
     )
 
     records, stats = pipeline.run(samples, checkpoint_jsonl=args.output_jsonl, resume=args.resume)
@@ -1109,6 +1290,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Exported TSV    : {args.output_tsv} ({written} pairs)")
     if args.output_jsonl is not None:
         print(f"Checkpoint JSONL: {args.output_jsonl}")
+    if args.report_json is not None:
+        args.report_json.parent.mkdir(parents=True, exist_ok=True)
+        report = {
+            "mode": mode_label,
+            "scorer": args.scorer,
+            "check_must_preserve": check_preserve,
+            "decontam_files": [str(x) for x in args.decontam_files],
+            "min_score": args.min_score,
+            "batch_sentences": args.batch_sentences,
+            "num_candidates": args.num_candidates,
+            "reasoning_effort": args.reasoning_effort,
+            "stats": stats,
+            "exported_tsv_rows": written,
+        }
+        args.report_json.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"Audit Report    : {args.report_json}")
     return 0
 
 
