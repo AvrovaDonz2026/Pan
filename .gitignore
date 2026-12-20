@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+distilled_train.tsv
+distilled_*.jsonl
+poc_*_results.json
+work/
+seed_corpus_out/
+data/
+runs/

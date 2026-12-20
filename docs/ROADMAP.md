@@ -1,7 +1,7 @@
 # Pan 研发路线图（Roadmap）
 
-> **文档版本**：v2.0（2026-12-15）｜**适用仓库**：`CeChat/pan`  
-> 本文档定义 Pan 从 CPU 架构验证到原生 SIMD 推理引擎落地的四个演进阶段。每个阶段均设有**硬性定量验收闸门（Exit Criteria）**——覆盖翻译质量（FLORES-200 COMET / chrF++）、INT8 体积红线与 4 核 CPU `batch=1` P50/P95 延迟——未达标不得进入下一阶段。
+> **文档版本**：v2.1（2026-12-20）｜**适用仓库**：`CeChat/pan`  
+> 本文档定义 Pan 从 CPU 架构验证、**Public Domain / CC0 / 自合成零署名语料管线** 到原生 SIMD 推理引擎与 Intel Arc B580 落地的四个演进阶段。每个阶段均设有**硬性定量验收闸门（Exit Criteria）**——覆盖隔离离线评测质量（`FLORES-200` / `WMT24++` `wmt22-comet-da` / chrF++）、INT8 体积红线与 4 核 CPU `batch=1` P50/P95 延迟——未达标不得进入下一阶段。
 
 ---
 
@@ -9,8 +9,8 @@
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: CPU 架构与收敛 PoC (已完成核心骨架与沙盒冒烟)"] --> G1{"Gate 1: 零 NaN 收敛 / INT8 ≤14 MB"}
-    G1 --> P2["Phase 2: Colab 百万级蒸馏与 A/B 淘汰赛 (SSRU vs CTC vs Refine)"]
+    P1["Phase 1: CPU 架构、零署名语料管线与 B580 导出 PoC (已完成核心骨架)"] --> G1{"Gate 1: 零 NaN 收敛 / INT8 ≤14 MB"}
+    G1 --> P2["Phase 2: PD/CC0 百万级蒸馏与 A/B 淘汰赛 (SSRU vs CTC vs Refine)"]
     P2 --> G2{"Gate 2: FLORES-200 COMET +1.5 / 选定主力拓扑"}
     G2 --> P3["Phase 3: QAT INT8/INT4 定型与多语对量产 (Shortlist 调优)"]
     P3 --> G3{"Gate 3: QAT ΔCOMET <0.2 / 整包 10–20 MB"}
@@ -20,32 +20,38 @@ flowchart LR
 
 ---
 
-## Phase 1：CPU 架构与收敛 PoC（当前阶段）
+## Phase 1：CPU 架构、零署名数据管线与收敛 PoC（当前阶段）
 
-**核心目标**：在不依赖大规模算力的前提下，跑通深瘦编码器 + 三分支解码器的完整代码闭环，验证梯度稳定性、合成重排收敛性与端侧体积/延迟数量级。
+**核心目标**：在不依赖大规模算力的前提下，跑通深瘦编码器 + 三分支解码器 + Public Domain / CC0 零署名数据管线 + Intel Arc B580 静态 W8A8 导出的完整代码闭环，验证梯度稳定性、合成重排收敛性与端侧体积/延迟数量级。
 
 ### 关键交付物
 - [x] **单文件零依赖 PoC（`deep_thin_nmt_poc.py`）**：完成 Pre-RMSNorm + RoPE + SwiGLU + DeepNorm 10L 编码器，支持 `1L-SSRU` 与 `1-Step CTC` 一键对比。
-- [x] **模块化生产骨架**：完成 `model.py`（含 `ssru`/`ctc`/`ctc_refine`、`share_enc_layers`、Per-Channel STE `QATLinear`）、`train.py`、`distill_pipeline.py`（多句 JSON 批蒸馏 + 启发式清洗 + ChrF-MBR / COMET-Kiwi + JSONL 断点续传）与 `shortlist_and_quant.py`。
+- [x] **零署名语料生成与 `Q01`–`Q05` 清洗管线**：完成 `generate_seed_corpus.py`（`--mvp_smoke --workers 4 --split_stress_eval` 实测 `7,500` 唯一行、`0.0925s` / `81,098.3 rows/s`，`train_seeds.jsonl` 与 Stress Slices A & C 间 `0` SHA-256 重叠）与 `prepare_corpus.py`（`Q01`–`Q05`、`--strict_pd_only --workers 4 --decontam_files --report_json` 实测保留 `6,105/6,500` 条、`0.2817s` / `23,077.99 rows/s`）。
+- [x] **模块化生产骨架**：完成 `model.py`（含 `ssru`/`ctc`/`ctc_refine`、`share_enc_layers`、Per-Channel STE `QATLinear`）、`train.py`、`distill_pipeline.py`（多句 JSON 批蒸馏 `--batch_sentences 16 --reasoning_effort low` + `Q06`–`Q12` 校验 `--check_must_preserve --decontam_files --report_json` + 商用零依赖 `--scorer chrf_mbr` + JSONL 断点续传）与 `shortlist_and_quant.py`。
+- [x] **Intel Arc B580 静态 W8A8 导出与 `18 MiB` L2 驻留审计（`export_b580.py`, commit `31adba9`）**：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cosine sim `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cosine sim `0.998815`）。
 - [x] **沙盒 CPU 冒烟与基线测速**：已在 Intel Xeon Platinum 8481C（2 逻辑核）完成 6L–12L 动态 INT8 测速、Lexical Shortlist 压缩验证（覆盖率 `94.15%`，投影计算量压缩 `105.0×`）及三分支零 NaN 收敛验证，结果回填至 `README.md`。
-- [ ] **Colab CLI 一键训练冒烟**：在 Colab 免费 T4 上验证 `train.py --fp16` 与 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low` 端到端链路畅通。
+- [ ] **Colab CLI 一键训练冒烟**：在 Colab 免费 T4 上验证 `pan_phase2_colab.ipynb`（`USE_ZERO_ATTRIB_PD = True`）、`train.py --fp16` 与 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low --scorer chrf_mbr` 端到端链路畅通。
 
 ### 定量验收闸门（Gate 1）
 
 | 验收维度 | 硬性指标 | 当前状态 / 实测值 |
 | :--- | :--- | :--- |
 | **训练稳定性** | 合成语序重排任务下 `ssru`、`ctc`、`ctc_refine`（含 `--qat`）全部零 NaN 稳定收敛 | **已达标**（Loss 稳定下降：`ssru 4.74→3.74`、`ctc 6.58→4.89`、`ctc_refine 13.24→9.76`） |
-| **INT8 体积红线** | 生产词表 `V=16,384` 下，`10L-SSRU` / `10L-CTC` 预估 INT8 体积 `<= 14.0 MB`（共享层模式 `<= 9.0 MB`） | **已达标**（`11.01 MiB`；开启 `share_enc_layers` 后 `7.88 MiB`） |
+| **INT8 体积红线** | 生产词表 `V=16,384` 下，`10L-SSRU` / `10L-CTC` 预估 INT8 体积 `<= 14.0 MB`（共享层模式 `<= 9.0 MB`） | **已达标**（`11.01 MiB`；开启 `share_enc_layers` 后 `7.88 MiB`；B580 静态 W8A8 `11.188 MiB` / `8.009 MiB`） |
 | **CPU `batch=1` 基线** | PyTorch Dynamic INT8 参考实现（`src=24→24`）吞吐 `> 1,000 tok/s`（P50 `< 24 ms`） | **已达标**（2 核沙盒实测：`10L-SSRU 13.98 ms / 1,717 tok/s`，`10L-CTC 8.01 ms / 2,997 tok/s`） |
 
 ---
 
-## Phase 2：Colab GPU 百万级蒸馏与 A/B 淘汰赛
+## Phase 2：Colab GPU 零署名百万级蒸馏与 A/B 淘汰赛
 
-**核心目标**：在真实语对（首发 `En↔Zh`，随后扩展 `En↔Ja` / `En↔De`）上构建 `2M–5M` 高纯度 LLM 蒸馏语料，在统一预算与评测协议下完成三种解码器的科学 A/B 对比，锁定生产主力拓扑。
+**核心目标**：在真实语对（首发 `En↔Zh`，随后扩展 `En↔Ja` / `En↔De`）上基于 **Public Domain / CC0 / 自合成零署名语料** 构建 `2M–5M` 高纯度 LLM 蒸馏语料，在统一预算与隔离离线评测协议下完成三种解码器的科学 A/B 对比，锁定生产主力拓扑。
 
 ### 关键交付物
-- **百万级蒸馏数据集**：使用 `GLM-5.3-Flash`（`--reasoning_effort low`，API 批蒸馏）与/或本地 vLLM `Gemma 4 12B/26B` 合成 `2M–5M` 候选池，经 `HeuristicFilter` + `HybridMBRCometReranker` 提纯后训练专属 SentencePiece Unigram 词表（对照 `V=16,384` 与 `V=32,768`）。
+- **商用零署名百万级蒸馏数据集**：
+  - 源语料白名单：US Federal Gov（`17 U.S.C. § 105`: SEC EDGAR、Federal Register、USPTO、Caselaw Access Project）、`PleIAs/common_corpus`（硬过滤 `Public Domain / CC0`）、Harvard `institutional-books-hl`（PD）、PRC Copyright Law Art. 5 法律法规/官方文件，以及 `generate_seed_corpus.py` 自合成现代对话 / UI 字符串 / 数值模板。
+  - 清洗与蒸馏：经 `prepare_corpus.py`（`Q01`–`Q05`, `--strict_pd_only`）清洗去污后，使用 `GLM-5.3-Flash`（`--batch_sentences 16 --reasoning_effort low`）与/或本地 vLLM `Gemma 4 12B/26B` 合成 `2M–5M` 候选池，经 `distill_pipeline.py`（`Q06`–`Q12`, `--check_must_preserve`, **`--scorer chrf_mbr`**）提纯，**严禁使用 `wmt22-cometkiwi-da`（`CC-BY-NC-SA` 非商用）**。
+  - 评测隔离：`FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集（13-word / 20-CJK-char n-gram 去污染）。
+  - 词表训练：基于蒸馏平行语料训练专属 SentencePiece Unigram 词表（对照 `V=16,384` 与 `V=32,768`）。
 - **统一 A/B 对照实验矩阵**（Colab L4/A100，`bf16` + 长度分桶）：
   1. `Pan-10L-1L-SSRU`（`d=256, d_ff=512`）
   2. `Pan-10L-1Step-CTC`（`2×` 上采样 + 1L 双向薄层）
@@ -55,9 +61,9 @@ flowchart LR
 
 ### 定量验收闸门（Gate 2）
 
-| 验收维度 | 硬性指标（以首发 `En↔Zh` FLORES-200 `devtest` 为准） |
+| 验收维度 | 硬性指标（以首发 `En↔Zh` 隔离评测集 `FLORES-200 devtest` / `WMT24++` 为准） |
 | :--- | :--- |
-| **FLORES-200 COMET (`wmt22-comet-da`)** | 主力模型（预期 `10L-1L-SSRU`）相对同体积 Bergamot 基线 **`+1.5` COMET 以上**（目标绝对值 `>= 82.0`）；`1-Step CTC` 或 `2-Step Refine` 与 `1L-SSRU` 落差 `<= 1.2` COMET |
+| **FLORES-200 COMET (`wmt22-comet-da`, `Apache-2.0` 离线评测专用)** | 主力模型（预期 `10L-1L-SSRU`）相对同体积 Bergamot 基线 **`+1.5` COMET 以上**（目标绝对值 `>= 82.0`）；`1-Step CTC` 或 `2-Step Refine` 与 `1L-SSRU` 落差 `<= 1.2` COMET |
 | **FLORES-200 chrF++** | 主力模型相对同体积 Bergamot 基线 **`+2.0` chrF++ 以上**，无明显漏译/复读退化 |
 | **INT8 体积红线** | 主力模型纯权重 INT8 体积 **`<= 16.0 MB`**（`V=16,384` 目标 `<= 12.5 MB`） |
 | **4 核 CPU `batch=1` 延迟（PyTorch/ONNX INT8）** | 常规 24-token 句：`1L-SSRU` **P50 `<= 28 ms` / P95 `<= 38 ms`**；`1-Step CTC` **P50 `<= 15 ms` / P95 `<= 22 ms`** |
@@ -111,7 +117,7 @@ flowchart LR
 - **纯 Go 零 CGO 引擎（`package pan`）**：`CGO_ENABLED=0` + Plan 9 汇编 SIMD 微核（运行时自动探测 AVX-512 VNNI / AVX2 / ARM64 NEON SDOT 并保留纯 Go 回退）；编码器采用 4 核持久化无锁 `WorkerPool`，`1L-SSRU` 小算子采用单核内联执行；暴露极简流式/单句 API 与可选 HTTP `DynamicBatcher`。
 - **C++20 轻量推理库**：零第三方重依赖，支持 `mmap` 加载 `.pan`，供桌面客户端与移动端（iOS/Android JNI）集成。
 - **WebAssembly SIMD128 产物**：编译为单 `.wasm` + 浏览器 Cache API / OPFS 缓存 `.pan`，支持纯前端离线毫秒级网页与实时字幕翻译。
-- **Intel Arc B580 云端静态 W8A8 引擎（OpenVINO GPU / SYCL + Level Zero）**：面向云端高并发 API 卖 Token 场景（`18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`12 GB` VRAM 多语对常驻）；导出静态 W8A8（含 Tied Embedding 量化，单模型严格 `< 14 MB` 驻留 L2），**服务端关闭句级动态 Shortlist**，改用规整 `16k` 全词表 XMX GEMM + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（宿主机需开启 Resizable BAR）。
+- **Intel Arc B580 云端静态 W8A8 引擎（OpenVINO GPU / SYCL + Level Zero）**：面向云端高并发 API 卖 Token 场景（`18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`12 GB` VRAM 多语对常驻）；由 `export_b580.py`（commit `31adba9`）导出审计：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cos `0.999531`）、`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`）；**服务端关闭句级动态 Shortlist**，改用规整 `16k` 全词表 XMX GEMM + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（宿主机需开启 Resizable BAR）。
 - **黄金数值校验集（`golden_vectors.bin`）**：随导出脚本生成固定测试句的 Encoder 隐藏态、Step-0 Logits 与贪心输出序列，纳入 Go / C++ / WASM 的 CI 回归测试。
 
 ### 定量验收闸门（Gate 4）

@@ -536,7 +536,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Architecture scan options
     p.add_argument("--enc_layers", type=int, nargs="+", default=[6, 8, 10, 12])
-    p.add_argument("--decoders", type=str, nargs="+", default=["ssru", "ctc"], choices=["ssru", "ctc", "ctc_refine"])
+    p.add_argument("--decoders", type=str, nargs="+", default=["ssru", "ctc", "ctc_refine"], choices=["ssru", "ctc", "ctc_refine"])
     p.add_argument("--vocab_size", type=int, default=16384)
     p.add_argument("--d_model", type=int, default=256)
     p.add_argument("--n_heads", type=int, default=8)

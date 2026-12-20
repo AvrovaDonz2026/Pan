@@ -1204,6 +1204,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--chrf_order", type=int, default=6)
     p.add_argument("--chrf_beta", type=float, default=2.0)
     p.add_argument("--comet_model", type=str, default="Unbabel/wmt22-cometkiwi-da")
+    p.add_argument(
+        "--allow_non_commercial_qe",
+        action="store_true",
+        help="Explicitly allow non-commercial QE models (e.g. CC-BY-NC-SA COMET-Kiwi) when --scorer is comet_kiwi or hybrid",
+    )
     p.add_argument("--comet_gpus", type=int, default=0)
     p.add_argument("--qe_weight", type=float, default=0.6)
     p.add_argument("--min_score", type=float, default=0.0)
@@ -1216,6 +1221,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+
+    # Non-Commercial QE License Guard: block CC-BY-NC-SA COMET-Kiwi unless explicitly opted in
+    if (
+        args.scorer in ("comet_kiwi", "hybrid")
+        and "cometkiwi" in args.comet_model.lower()
+        and not args.allow_non_commercial_qe
+    ):
+        print(
+            f"Error: Non-commercial QE model blocked: --scorer={args.scorer} with "
+            f"--comet_model='{args.comet_model}' references COMET-Kiwi (CC-BY-NC-SA, non-commercial). "
+            "Use the clean zero-attribution commercial default `--scorer chrf_mbr`, "
+            "specify a commercially licensed QE model, or pass `--allow_non_commercial_qe` to override.",
+            file=sys.stderr,
+        )
+        return 2
+
     extra_headers = parse_extra_headers(args.extra_header)
     limiter = RateLimiter(args.rpm)
 

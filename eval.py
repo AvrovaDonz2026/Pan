@@ -961,7 +961,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--d_model", type=int, default=256)
     p.add_argument("--n_heads", type=int, default=8)
     p.add_argument("--d_ff", type=int, default=512)
-    p.add_argument("--enc_layers", type=int, default=6)
+    p.add_argument("--enc_layers", type=int, default=10)
     p.add_argument("--dec_layers", type=int, default=1)
     p.add_argument("--share_enc_layers", action="store_true")
     p.add_argument("--ctc_upsample", type=int, default=2)

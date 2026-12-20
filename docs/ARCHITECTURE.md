@@ -1,7 +1,7 @@
 # Pan 技术架构白皮书
 
-> **文档版本**：v2.0（2026-12-15）｜**代码基线**：`CeChat/pan`（`model.py` / `distill_pipeline.py` / `train.py` / `shortlist_and_quant.py`）  
-> **目标规格**：通用 4 核 CPU、`batch=1` 实时吞吐 **>1,000 tok/s**、单语对 INT8 体积 **10–20 MB**，以现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
+> **文档版本**：v2.1（2026-12-20）｜**代码基线**：`CeChat/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `shortlist_and_quant.py` / `export_b580.py`）  
+> **目标规格**：通用 4 核 CPU、`batch=1` 实时吞吐 **>1,000 tok/s**、单语对 INT8 体积 **10–20 MB**，以 **Public Domain / CC0 / 自合成零署名语料** 与现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
 
 ---
 
@@ -160,29 +160,47 @@ flowchart TB
 
 ---
 
-## 3. 现代蒸馏提纯管线与 QAT 量化感知微调
+## 3. 零署名合规数据管线、现代蒸馏提纯与 QAT 量化感知微调
 
-> **核心结论**：11.5M 小容量学生模型的质量上限取决于目标分布的条件熵——通过多句 JSON 批蒸馏、启发式硬清洗与 ChrF-MBR / COMET-Kiwi 重排将多模态译文坍缩为单一高共识目标，再辅以尾段 Per-Channel INT8 QAT，可在几乎零掉点的前提下完成端侧压缩。
+> **核心结论**：11.5M 小容量学生模型的质量上限取决于目标分布的条件熵与语料纯净度——通过 **Public Domain / CC0 / 自合成零署名源语料**（`generate_seed_corpus.py` + `prepare_corpus.py` `Q01`–`Q05`）、多句 JSON 批蒸馏、`Q06`–`Q12` 硬清洗与零依赖 **`chrf_mbr`** 重排将多模态译文坍缩为单一高共识目标，再辅以尾段 Per-Channel INT8 QAT，可在商用零署名合规前提下实现几乎零掉点的端侧压缩。
 
-### 3.1 现代蒸馏与提纯流水线图
+### 3.1 Public Domain / CC0 / 自合成零署名数据策略
 
-下图对应 `distill_pipeline.py` 的生产级数据闭环（支持 `--batch_sentences` 打包、`--rpm` 限速、`--reasoning_effort` 控制、`--extra_header` 网关透传与 `--resume` 增量断点续传）：
+- **商用零署名源语料白名单**（通过 `prepare_corpus.py --strict_pd_only` 强制执行，替代旧版 `OPUS-100` 默认主语料路线）：
+  1. **US Federal Government works（`17 U.S.C. § 105`）**：SEC EDGAR、Federal Register、USPTO、Caselaw Access Project。
+  2. **公有领域开放语料库**：`PleIAs/common_corpus`（硬过滤至 `Public Domain / CC0`）、Harvard `institutional-books-hl`（PD）。
+  3. **中国法律与官方文件**：依据《中华人民共和国著作权法》第 5 条（PRC Copyright Law Art. 5）的法律法规及官方文件。
+  4. **自合成现代语料**：现代对话（dialogue）、UI 字符串与数值/占位符模板（`generate_seed_corpus.py`）。
+- **商用 QA 打分器与评测许可边界**：
+  - 商用蒸馏 QA 默认且仅推荐内置零依赖 **`chrf_mbr`**（`--scorer chrf_mbr`）。
+  - **`wmt22-cometkiwi-da` 为 `CC-BY-NC-SA`（非商用许可）**：**严禁用于商用训练数据筛选或蒸馏重排**。
+  - **`wmt22-comet-da`（`Apache-2.0`）**：**仅限内部离线评测使用**。
+- **评测集隔离与去污染**：`FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集；`prepare_corpus.py` 与 `distill_pipeline.py` 通过 `--decontam_files` 统一执行 **13-word（EN）/ 20-CJK-char（ZH）n-gram 去污染**。
+
+### 3.2 `generate_seed_corpus.py` + `prepare_corpus.py`（`Q01`–`Q05`）实测
+
+- **`generate_seed_corpus.py`**（`--mvp_smoke --workers 4 --split_stress_eval`）：多进程生成 UI、实体、对话、技术四类零署名种子并分离哈希零重叠的压力测试集，实测生成 **`7,500`** 条唯一记录，耗时 **`0.0925s`**（**`81,098.3 rows/s`**），`train_seeds.jsonl` 与 Stress Slices A & C 间 **`0`** 条 SHA-256 重叠。
+- **`prepare_corpus.py`**（`Q01`–`Q05`，`--strict_pd_only --workers 4 --decontam_files --report_json`）：执行许可证硬过滤、古英语/OCR 噪声剔除、规范化去重、领域长度分桶与 13-word / 20-CJK-char 去污染，实测保留 **`6,105/6,500`** 条，耗时 **`0.2817s`**（**`23,077.99 rows/s`**）。
+
+### 3.3 现代蒸馏与 `Q06`–`Q12` 提纯流水线图
+
+下图对应 `distill_pipeline.py` 的生产级数据闭环（支持 `--batch_sentences 16` 打包、`--rpm` 限速、`--reasoning_effort low` 控制、`--extra_header` 网关透传、`--check_must_preserve` 实体/数字/占位符多重集守恒、`--decontam_files` 去污染、`--report_json` 审计报告与 `--resume` 增量断点续传）：
 
 ```mermaid
 flowchart LR
-    IN["源语料输入 (.jsonl / .tsv)"] --> CHK{"--resume 断点检查"}
+    IN["PD/CC0/自合成清洗语料 (.jsonl / .tsv)"] --> CHK{"--resume 断点检查"}
     CHK -- "已存在 sample_id" --> SKIP["从已有 JSONL 跳过已完成样本"]
-    CHK -- "待处理样本" --> PACK["多句打包 (--batch_sentences N) + RateLimiter RPM 限速 + ThreadPoolExecutor 并发"]
+    CHK -- "待处理样本" --> PACK["多句打包 (--batch_sentences 16) + RateLimiter RPM 限速 + ThreadPoolExecutor 并发"]
 
-    PACK --> API["OpenAI 兼容教师 API (含 reasoning_effort / extra_header / 指数退避重试)"]
+    PACK --> API["OpenAI 兼容教师 API (--reasoning_effort low / extra_header / 指数退避重试)"]
     API --> PARSE{"_extract_json_array 解析与长度对齐校验"}
     PARSE -- "对齐成功" --> UNPACK["解包每句 N 条原始候选"]
     PARSE -- "解析/长度失败" --> FB["自动降级: 单句回退请求 generate()"]
     FB --> UNPACK
 
-    UNPACK --> CLEAN["HeuristicFilter 启发式清洗: 去套话前缀 → 空/纯标点 → 原文照抄 → 字符密度感知长度比(CJK 2.5×) → N-gram 复读死循环"]
-    CLEAN --> RERANK["CandidateReranker 重排: ChrF-MBR / COMET-Kiwi / Hybrid (1-w)·MBR + w·QE"]
-    RERANK --> GATE{"best.score ≥ min_score?"}
+    UNPACK --> CLEAN["Q06-Q12 清洗: 去套话前缀 → 空/纯标点 → 原文照抄 → 字符密度感知长度比(CJK 2.5×) → N-gram 复读 → --check_must_preserve 实体/数字/占位符守恒"]
+    CLEAN --> RERANK["商用安全重排: --scorer chrf_mbr (零依赖; 禁用 CC-BY-NC-SA wmt22-cometkiwi-da)"]
+    RERANK --> GATE{"best.score ≥ min_score & 通过去污染?"}
 
     GATE -- "通过" --> KEEP["保留最高共识单一译文"]
     GATE -- "丢弃" --> DROP["标记 tgt=null 并记录 rejected_reasons"]
@@ -191,15 +209,16 @@ flowchart LR
     DROP --> FLUSH
     SKIP --> MERGE["按原始顺序聚合记录"]
     FLUSH --> MERGE
-    MERGE --> TSV["导出平行训练语料 --output_tsv (可选第 3 列分数)"]
+    MERGE --> TSV["导出平行训练语料 --output_tsv + --report_json 审计报告"]
 ```
 
-### 3.2 启发式过滤与 MBR 重排的关键细节
+### 3.4 启发式过滤、`Q12` 守恒与 MBR 重排的关键细节
 
 - **脚本感知有效长度比**：中英等 Latin↔CJK 语对的字符数天然不对称，`HeuristicFilter` 将每个 CJK 字符折算为 `2.5×` 拉丁字符信息密度（`eff_len = non_cjk + 2.5 * cjk`），在 `[0.35, 2.8]` 区间内精准剔除漏译与幻觉扩写。
-- **零依赖基线与神经 QE 融合**：默认内置零依赖字符 6-gram `ChrFMBRReranker`（$U(h_i) = \frac{1}{N-1}\sum_{j \ne i}\text{chrF}(h_i, h_j)$），可在无 GPU 环境下直接完成共识提纯；在配备 GPU 时可切换 `--scorer hybrid`，以 `0.4 × chrF-MBR + 0.6 × COMET-Kiwi (wmt22-cometkiwi-da)` 联合选优，兼顾语义忠实度与分布单峰性。
+- **`Q12` 多重集守恒与去污染**：启用 `--check_must_preserve` 后，校验占位符、URL、货币符号与数字在源/译文之间的多重集一致；启用 `--decontam_files` 后，过滤任何命中评测集 13-word（EN）/ 20-CJK-char（ZH）n-gram 的样本，并通过 `--report_json` 持久化 `Q06`–`Q12` 审计指标。
+- **商用零依赖 `chrf_mbr` 共识重排**：默认内置零依赖字符 6-gram `ChrFMBRReranker`（$U(h_i) = \frac{1}{N-1}\sum_{j \ne i}\text{chrF}(h_i, h_j)$），可在无 GPU 且完全商用零署名合规的环境下完成共识提纯。切勿在商用蒸馏管线中使用 `wmt22-cometkiwi-da`（`CC-BY-NC-SA` 非商用）。
 
-### 3.3 QAT（量化感知微调）策略与导出对齐
+### 3.5 QAT（量化感知微调）策略与导出对齐
 
 窄宽度模型（`d_model=256`）的 SwiGLU 门控通道容易产生激活离群值，纯离线 PTQ 常造成 `0.5–1.5` COMET 掉点。Pan 在 `model.py` 与 `train.py` 中采用 **BF16/FP16 全量收敛 → 最后 10–15% 步数开启 QAT 尾段微调** 的两阶段策略：
 
@@ -229,14 +248,14 @@ flowchart LR
 
 | Colab 规格 | 硬件特性 | API 批蒸馏（`distill_pipeline.py`） | 本地 vLLM 教师部署 | 学生训练与 QAT（`train.py`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **免费 T4（16 GB）** | Turing 架构；仅支持 `FP16`（无原生 `BF16`），显存带宽 ~320 GB/s | **强烈推荐**：几乎不占显存；开启 `--batch_sentences 8–16 --concurrency 8–16 --resume`，GPU 可兼跑 `COMET-Kiwi` QE 打分 | **不推荐**：16 GB 仅勉强塞下 7B–12B INT4/AWQ，KV Cache 极小、批吞吐低 | **适合 PoC 与单语对轻量实验**：Pan 仅 ~11.5M 参数，开启 `--fp16` + 长度分桶 + `batch_size=128–256` 可流畅训练 |
-| **L4（24 GB）** | Ada Lovelace 架构；**原生 `BF16` + FP8**，能效比极高 | **搭配 Hybrid QE 使用**：纯调 API 略浪费，推荐开启 `--scorer hybrid --comet_gpus 1` 同步完成神经 QE 重排 | **高性价比甜蜜点**：可流畅运行 **`Gemma 4 12B`（BF16/FP8）** 或 **`Gemma 4 26B`（FP8/AWQ）**，配合本地 `127.0.0.1:8000/v1` 零费用跑批 | **Phase 2–3 主力训练卡**：原生 `--bf16` + `batch_size=256–512`，数小时内完成 2M–5M 语料收敛与尾段 QAT 微调 |
-| **A100（80 GB）** | Ampere 架构；原生 `BF16`、HBM2e 2 TB/s 超高带宽 | **仅用于超大规模离线 QE**：适合对数百万候选池集中执行 `COMET-Kiwi` / `COMET-22` 大 Batch 评分 | **满血本地教师引擎**：无压力托管 **`Gemma 4 26B`（BF16）**、`Qwen 32B–72B`（FP8/AWQ），vLLM 大并发吞吐拉满且零 RPM 限制 | **Phase 2 A/B 矩阵与多语对批量冲刺**：快速并行对比 `ssru` / `ctc` / `ctc_refine` × `V=16k/32k`，以及 6 组多语对规模化量产 |
+| **免费 T4（16 GB）** | Turing 架构；仅支持 `FP16`（无原生 `BF16`），显存带宽 ~320 GB/s | **强烈推荐**：几乎不占显存；开启 `--batch_sentences 16 --reasoning_effort low --scorer chrf_mbr --check_must_preserve --resume` | **不推荐**：16 GB 仅勉强塞下 7B–12B INT4/AWQ，KV Cache 极小、批吞吐低 | **适合 PoC 与单语对轻量实验**：Pan 仅 ~11.5M 参数，开启 `--fp16` + 长度分桶 + `batch_size=128–256` 可流畅训练 |
+| **L4（24 GB）** | Ada Lovelace 架构；**原生 `BF16` + FP8**，能效比极高 | **商用零依赖 `chrf_mbr`**：纯 API 批蒸馏无需挂载非商用 QE 模型（**禁用 `wmt22-cometkiwi-da` `CC-BY-NC-SA`**） | **高性价比甜蜜点**：可流畅运行 **`Gemma 4 12B`（BF16/FP8）** 或 **`Gemma 4 26B`（FP8/AWQ）**，配合本地 `127.0.0.1:8000/v1` 零费用跑批 | **Phase 2–3 主力训练卡**：原生 `--bf16` + `batch_size=256–512`，数小时内完成 2M–5M 语料收敛与尾段 QAT 微调 |
+| **A100（80 GB）** | Ampere 架构；原生 `BF16`、HBM2e 2 TB/s 超高带宽 | **仅用于离线评测**：适合对隔离评测集执行 `wmt22-comet-da`（`Apache-2.0`）大 Batch 离线评测 | **满血本地教师引擎**：无压力托管 **`Gemma 4 26B`（BF16）**、`Qwen 32B–72B`（FP8/AWQ），vLLM 大并发吞吐拉满且零 RPM 限制 | **Phase 2 A/B 矩阵与多语对批量冲刺**：快速并行对比 `ssru` / `ctc` / `ctc_refine` × `V=16k/32k`，以及 6 组多语对规模化量产 |
 
 ### 4.3 推荐实操工作流
 
-1. **零成本/低预算启动（T4 + `GLM-5.3-Flash` API）**：在免费 T4 实例上运行 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low --batch_sentences 12 --concurrency 12 --output_jsonl ckpt.jsonl --resume`，将 2M 源句分片增量落盘；完成后原地用 T4 跑 `train.py --fp16` 验证 `1L-SSRU` 与 `1-Step CTC` 基线。
-2. **中规模量产（L4 + 本地 `Gemma 4` / `GLM-5.3-Flash` + Hybrid QE）**：在 L4 上用 vLLM 托管 `Gemma 4 12B/26B`（或结合 `GLM-5.3-Flash` 做双教师候选池），开启 `--scorer hybrid --comet_gpus 1` 产出高纯度语料，再直接切换 L4 `--bf16` 完成完整训练与 QAT 定型。
+1. **零成本/低预算启动（T4 + `GLM-5.3-Flash` API）**：先运行 `generate_seed_corpus.py --mvp_smoke --workers 4 --split_stress_eval` 与 `prepare_corpus.py --strict_pd_only --workers 4 --decontam_files ...`，再在免费 T4 实例上运行 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low --batch_sentences 16 --scorer chrf_mbr --check_must_preserve --output_jsonl ckpt.jsonl --resume` 增量落盘；完成后原地用 T4 跑 `train.py --fp16` 验证 `1L-SSRU` 与 `1-Step CTC` 基线。
+2. **中规模量产（L4 + 本地 `Gemma 4` / `GLM-5.3-Flash` + `chrf_mbr`）**：在 L4 上用 vLLM 托管 `Gemma 4 12B/26B`（或结合 `GLM-5.3-Flash` 做双教师候选池），继续使用商用零依赖 `--scorer chrf_mbr` + `--check_must_preserve` 产出高纯度语料，再直接切换 L4 `--bf16` 完成完整训练与 QAT 定型。离线质量验收使用隔离的 `FLORES-200` / `WMT24++` 与 `wmt22-comet-da`（`Apache-2.0`）。
 
 ---
 
@@ -291,6 +310,6 @@ Pan 明确区分两类硬件缓存部署形态，共享同一训练权重但采�
 | 部署形态 | 目标硬件与缓存预算 | 量化与词表策略 | 推理图与批处理策略 |
 | :--- | :--- | :--- | :--- |
 | **端侧即时翻译（Edge）** | 通用 CPU（单核 L2 `1–2 MiB` / L3 `16–36 MiB`，含 13/14 代酷睿共享 LLC） | INT8 权重 + `k=512` 句级 Shortlist（Decoder `0.75 MB` + Shortlist `128 KB` 完整驻留单核 L2） | **`batch=1` 单核绑定**（避免 OpenMP 同步开销）；可选 CTC-Draft + `1L-SSRU` 投机并行验证（`t=4/8` 小 GEMM 提速 `1.92×–2.55×`） |
-| **云端高并发 API（Cloud Token Serving）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，单模型 `7.9–11.8 MB` 严守 `< 14 MB` L2 红线；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
+| **云端高并发 API（Cloud Token Serving）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，由 `export_b580.py`（commit `31adba9`）导出审计：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cos `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`）；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
 
 - **扩大版压力测试结论（`poc_scaleup_*.py`，`V=1,024`, 25k/1k, 45% 主从句倒装）**：在长句强重排语对（如 En↔Zh）上，`1L-SSRU` 以 **`95.38%` 1-WER / `34.3%` EM** 断层领先 `1-Step CTC`（`58.72%`）与 `2-Step CTC-Refine`（`Shared 6L` `58.61%`），确立 `1L-SSRU` 为 En↔Zh 绝对生产主力；同时 `--share_enc_layers` 不仅压缩 `33.2%` 参数，还在有限步数下带来 `+15.65 pp` 正则化收益。

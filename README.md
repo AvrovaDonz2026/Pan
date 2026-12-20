@@ -2,14 +2,14 @@
 
 面向端侧 CPU 即时推理的新一代轻量级神经机器翻译（NMT）架构与全链路训练管线。
 
-Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理（`batch=1`）条件下实现 **>1,000 tok/s** 实时吞吐，将完整模型体积控制在 **10–20 MB（INT8）**，并通过**开源合规的多语言 LLM 序列级蒸馏**逼近大模型翻译质量，服务于浏览器扩展、本地桌面客户端及离线边缘设备。
+Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理（`batch=1`）条件下实现 **>1,000 tok/s** 实时吞吐，将完整模型体积控制在 **10–20 MB（INT8）**，并通过**开源合规的多语言 LLM 序列级蒸馏**与 **Public Domain / CC0 / 自合成零署名语料**逼近大模型翻译质量，服务于浏览器扩展、本地桌面客户端及离线边缘设备。
 
 | 核心维度 | 设计目标 | 当前沙盒 2 核 CPU 实测参考 |
 | :--- | :--- | :--- |
 | **INT8 权重体积** | 10–20 MB（`V=16,384`） | **8.50–12.26 MB**（跨层共享低至 **7.88 MB**） |
 | **`batch=1` 端侧吞吐** | 4 核 CPU >1,000 tok/s | 1–2 核即达 **1,704–3,103 tok/s**（`B=32` 达 **11,776 tok/s**） |
-| **云端高并发部署端** | **Intel Arc B580**（`18 MiB` L2 / `233 TOPS` INT8 XMX） | INT8 全模型 `11.0–11.8 MB`（共享层 `7.9 MB`）100% 常驻 L2，静态 W8A8 微批服务 |
-| **蒸馏数据合规性** | 仅使用开源/商用合规多语言 LLM | 支持 OpenCode Go / Command Code / vLLM + `GLM-5.3-Flash` |
+| **云端高并发部署端** | **Intel Arc B580**（`18 MiB` L2 / `233 TOPS` INT8 XMX） | `export_b580.py`（`31adba9`）静态 W8A8：非共享 `10L+1L` = **`11.188 MiB`**（`8x64`/`16x64`，cos `0.999531`）；共享层 = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`） |
+| **语料与蒸馏数据合规性** | 商用零署名（Public Domain / CC0 / 自合成）+ 开源合规 LLM | `generate_seed_corpus.py` + `prepare_corpus.py`（`Q01`–`Q05` `--strict_pd_only`）+ `distill_pipeline.py`（`Q06`–`Q12` `--scorer chrf_mbr`） |
 | **量化友好度** | 端到端 QAT 定型，零后训练大幅掉点 | 44 层 per-channel INT8 QAT 稳定收敛 |
 
 ## 为什么在 2026 年重做轻量级翻译模型
@@ -19,24 +19,46 @@ Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理
 | 演进维度 | 经典 Bergamot（2019–2021） | Pan（2026） | 工程收益 |
 | :--- | :--- | :--- | :--- |
 | **编码器微架构** | 6 层宽网络（`d=512`）、Post-LN、ReLU | **10–12 层深瘦网络**（`d=256, d_ff=512`）、Pre-RMSNorm + RoPE + SwiGLU + DeepNorm | 同样预算下更深的语义组合能力，权重严格对齐 64B Cache Line 与 SIMD 宽度 |
-| **蒸馏教师与数据** | 传统 NMT 教师 + 单路 Beam 译文 | **开源合规多语言 LLM**（如 `GLM-5.3-Flash`）多句 Batch 生成 + 启发式清洗 + **MBR / COMET-Kiwi** 重排 | 消除多模态翻译歧义，显著降低小容量学生模型的学习熵 |
+| **语料合规与蒸馏** | 传统 NMT 教师 + 单路 Beam 译文 | **PD / CC0 / 自合成零署名源语料** + 开源合规 LLM（如 `GLM-5.3-Flash`）多句 Batch 蒸馏 + `Q01`–`Q12` 清洗 + 零依赖 **`chrf_mbr`** 共识重排 | 商用零署名无版权风险，消除多模态翻译歧义，显著降低小容量学生模型的学习熵 |
 | **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
-| **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出 | 直接面向端侧 INT8 推理引擎定型，收敛更稳 |
+| **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出（含 `export_b580.py`） | 直接面向端侧与 B580 INT8 推理引擎定型，收敛更稳 |
+
+## 数据合规与评测隔离策略（Zero-Attribution PD / CC0）
+
+Pan 商用训练语料严格采用 **Public Domain / CC0 / 自合成零署名** 路线，不依赖 `OPUS-100` 作为默认商用主语料：
+
+- **允许的商用零署名源语料**：
+  1. **美国联邦政府作品（`17 U.S.C. § 105`）**：SEC EDGAR、Federal Register、USPTO、Caselaw Access Project。
+  2. **公有领域开放语料库**：`PleIAs/common_corpus`（硬过滤至 `Public Domain / CC0`）、Harvard `institutional-books-hl`（PD）。
+  3. **中国法律与官方文件**：依据《中华人民共和国著作权法》第 5 条（PRC Copyright Law Art. 5）不受保护的法律法规及官方文件。
+  4. **自合成现代语料**：现代对话（dialogue）、UI 字符串与数值/占位符模板（由 `generate_seed_corpus.py` 多进程生成）。
+- **商用蒸馏 QA 打分器约束**：
+  - 默认商用安全打分器：内置零依赖 **`chrf_mbr`**（`--scorer chrf_mbr`）。
+  - **`wmt22-cometkiwi-da` 为 `CC-BY-NC-SA`（非商用）**：**严禁用于商用训练数据筛选或蒸馏重排**。
+  - **`wmt22-comet-da`（`Apache-2.0`）**：**仅限内部离线评测使用**。
+- **评测集严格隔离**：`FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测基准；通过 `prepare_corpus.py` 与 `distill_pipeline.py` 的 `--decontam_files` 执行 **13-word（EN）/ 20-CJK-char（ZH）n-gram 去污染**。
 
 ## 端到端系统架构
 
-Pan 将数据蒸馏、模型训练、量化压缩与端侧推理打通为一条可断点续传的闭环流水线：
+Pan 将零署名语料生成、清洗去污、数据蒸馏、模型训练、量化压缩与多端推理导出打通为一条可断点续传的闭环流水线：
 
 ```mermaid
 flowchart TB
-    subgraph S1["1. 开源合规蒸馏与限速采集 (distill_pipeline.py)"]
-        A1["源语料输入 (JSONL / TSV)"] --> A2["多教师 / GLM-5.3-Flash 多句 JSON Batch 蒸馏"]
-        A2 --> A3["RPM 限速器 + 增量 JSONL 断点续传 (--resume)"]
+    subgraph S0["0. 零署名种子语料与 PD 源 (generate_seed_corpus.py)"]
+        Z1["PD/CC0 公共域 (17 U.S.C. § 105 / common_corpus / institutional-books-hl / PRC Art. 5)"] --> Z3["train_seeds.jsonl + 哈希隔离 Stress Slices A & C"]
+        Z2["自合成现代对话 / UI 字符串 / 数值模板"] --> Z3
     end
 
-    subgraph S2["2. 数据清洗与降熵提纯"]
-        A3 --> B1["启发式清洗 (空值 / 源文照抄 / 长度比 / N-gram 复读检测)"]
-        B1 --> B2["MBR (chrF) / COMET-Kiwi 重排与低分过滤"]
+    subgraph S1["1. 清洗与去污染 (prepare_corpus.py Q01-Q05)"]
+        Z3 --> P1["--strict_pd_only + 脚本/古英语/OCR 过滤 + 规范化去重"]
+        P1 --> P2["13-word / 20-CJK-char n-gram 去污染 (--decontam_files) + --report_json"]
+    end
+
+    subgraph S2["2. 开源合规蒸馏与 Q06-Q12 提纯 (distill_pipeline.py)"]
+        P2 --> A2["多教师 / GLM-5.3-Flash 多句 JSON Batch 蒸馏 (--batch_sentences 16 --reasoning_effort low)"]
+        A2 --> A3["RPM 限速器 + 增量 JSONL 断点续传 (--resume)"]
+        A3 --> B1["启发式清洗 + Q12 实体/数字/占位符多重集守恒 (--check_must_preserve)"]
+        B1 --> B2["商用零依赖 chrf_mbr 重排与低分过滤 (--scorer chrf_mbr)"]
         B2 --> B3["低熵伪平行训练集 (TSV / JSONL)"]
     end
 
@@ -46,9 +68,9 @@ flowchart TB
         C2 --> C3["Per-Channel INT8 QAT + EMA 权重平滑"]
     end
 
-    subgraph S4["4. 词法压缩与端侧即时推理 (shortlist_and_quant.py)"]
-        C3 --> D1["词法对齐 Shortlist 构建 + INT8 量化导出"]
-        D1 --> D2["端侧 CPU batch=1 实时推理 (>1,000 tok/s, 10-20 MB)"]
+    subgraph S4["4. 词法压缩、端侧推理与 B580 导出"]
+        C3 --> D1["shortlist_and_quant.py: 词法对齐 Shortlist + 动态 INT8 端侧 batch=1 (>1,000 tok/s)"]
+        C3 --> D2["export_b580.py: 静态 W8A8 导出 + Intel Arc B580 18 MiB L2 驻留审计"]
     end
 ```
 
@@ -122,6 +144,10 @@ flowchart TB
   - `ctc`（含 `--qat` + `--share_enc_layers`）：Loss `6.58 → 4.89`
   - `ctc_refine`（含 `--qat` + `--bf16`）：联合 Loss `13.24 → 9.76`
   - 三路均在 CPU 上零 NaN 稳定收敛。
+- **数据管线与 B580 静态 W8A8 导出实测**：
+  - `generate_seed_corpus.py --mvp_smoke --workers 4 --split_stress_eval`：生成 **`7,500`** 条唯一记录，耗时 **`0.0925s`**（**`81,098.3 rows/s`**），`train_seeds.jsonl` 与 Stress Slices A & C 间 **`0`** 条 SHA-256 重叠。
+  - `prepare_corpus.py`（`Q01`–`Q05`，`--strict_pd_only --workers 4 --decontam_files --report_json`）：保留 **`6,105/6,500`** 条，耗时 **`0.2817s`**（**`23,077.99 rows/s`**）。
+  - `export_b580.py`（commit `31adba9`，Intel Arc B580 `18 MiB` 共享 L2）：非共享 `10L+1L` = **`11.188 MiB`**（可容纳 `8x64` / `16x64`，余弦相似度 **`0.999531`**）；开启 `--share_enc_layers` = **`8.009 MiB`**（最高可容纳 `32x64`，余弦相似度 **`0.998815`**）。
 
 ## 快速上手
 
@@ -178,26 +204,43 @@ python3 shortlist_and_quant.py \
   --shortlist_k 128
 ```
 
-### 3. 一条龙实战闭环（语料准备 → 16k 词表 → 批量蒸馏 → 三路 A/B/C 淘汰赛 → FLORES-200 评测）
+### 3. 一条龙实战闭环（零署名种子生成 → `Q01`–`Q05` 清洗去污 → 16k 词表 → `Q06`–`Q12` 批量蒸馏 → 三路 A/B/C 淘汰赛 → FLORES-200 评测 → B580 导出）
 
-#### Step 1：源语料清洗、去重与长度分层抽样（`prepare_corpus.py`）
+#### Step 0：零署名种子语料生成与 PD 源编排（`generate_seed_corpus.py`）
 
-先通过 `--dry_run` 验证本地清洗与分层抽样逻辑，再从本地文件或 HuggingFace `datasets` 生成待蒸馏源语料 TSV：
+多进程生成自合成现代对话 / UI 字符串 / 数值模板，并自动切分哈希零重叠的 Stress Slices A (`ui`) 与 C (`entities`)；同时支持查看或拉取已登记的 Public Domain 数据源（US Federal Gov `17 U.S.C. § 105`、`PleIAs/common_corpus`、Harvard `institutional-books-hl`、PRC Art. 5）：
+
+```bash
+# 快速冒烟并隔离压力测试集（实测 7,500 唯一行，0.0925s / 81,098.3 rows/s，0 SHA-256 重叠）
+python3 generate_seed_corpus.py \
+  --mvp_smoke \
+  --workers 4 \
+  --out_dir data/seeds_pd_smoke \
+  --split_stress_eval
+
+# 查看已登记的 Public Domain / CC0 语料源清单
+python3 generate_seed_corpus.py --list_pd_sources
+```
+
+#### Step 1：`Q01`–`Q05` 源语料清洗、去重与去污染（`prepare_corpus.py`）
+
+默认强制启用 `--strict_pd_only`，执行古英语/OCR 过滤、规范化去重与 **13-word（EN）/ 20-CJK-char（ZH）n-gram 去污染**，并输出 JSON 审计报告（实测 `6,105/6,500` 条保留，`0.2817s` / `23,077.99 rows/s`）：
 
 ```bash
 # 本地离线冒烟
 python3 prepare_corpus.py --dry_run --output /tmp/pan_prepared_dry.tsv
 
-# 从 HuggingFace 流式抽样并清洗去重（输出供 distill_pipeline.py 使用）
+# 严格 PD/CC0 模式清洗自合成种子并隔离评测/压力集
 python3 prepare_corpus.py \
-  --hf_dataset HuggingFaceFW/fineweb-edu \
-  --hf_config sample-10BT \
-  --hf_streaming \
-  --hf_limit 200000 \
-  --lang en \
-  --max_samples 50000 \
-  --single_col \
-  --output data/mono_en.tsv
+  --input data/seeds_pd_smoke/train_seeds.jsonl \
+  --src_key src \
+  --lang any \
+  --domain auto \
+  --strict_pd_only \
+  --workers 4 \
+  --decontam_files data/seeds_pd_smoke/eval_stress_slice_a_ui.jsonl data/seeds_pd_smoke/eval_stress_slice_c_entities.jsonl \
+  --output data/train_src_only_pd.tsv \
+  --report_json data/clean_report_pd.json
 ```
 
 #### Step 2：训练 16k 共享 SentencePiece 词表（`train_spm.py`）
@@ -221,7 +264,7 @@ python3 train_spm.py \
   --character_coverage 0.9995
 ```
 
-#### Step 3：多句 JSON Batch 蒸馏（`distill_pipeline.py`）
+#### Step 3：多句 JSON Batch 蒸馏与 `Q06`–`Q12` 商用安全提纯（`distill_pipeline.py`）
 
 先用离线 `--dry_run` 验证清洗、chrF-MBR 重排与 TSV/JSONL 导出闭环：
 
@@ -229,13 +272,13 @@ python3 train_spm.py \
 python3 distill_pipeline.py --dry_run --batch_sentences 4 --output_jsonl work/dry_ckpt.jsonl
 ```
 
-生产蒸馏时，`distill_pipeline.py` 支持通过 OpenAI 兼容接口对接 **OpenCode Go**、**Command Code** 或本地 **vLLM / SGLang**，将 16 条源句打包为单次 JSON 请求以摊薄请求配额与延迟，并自动进行 RPM 限速与增量 JSONL 断点续传：
+生产蒸馏时，`distill_pipeline.py` 支持通过 OpenAI 兼容接口对接 **OpenCode Go**、**Command Code** 或本地 **vLLM / SGLang**，将 16 条源句打包为单次 JSON 请求以摊薄请求配额与延迟，并自动执行 RPM 限速、增量 JSONL 断点续传、`Q12` 实体/数字/占位符多重集守恒校验（`--check_must_preserve`）与 n-gram 去污染（`--decontam_files`）：
 
 ```bash
 export OPENAI_API_KEY="<your_api_key>"
 
 python3 distill_pipeline.py \
-  --input data/mono_en.tsv \
+  --input data/train_src_only_pd.tsv \
   --api_base "https://<gateway-host>/v1" \
   --model "glm-5.3-flash" \
   --src_lang "English" \
@@ -247,12 +290,15 @@ python3 distill_pipeline.py \
   --concurrency 4 \
   --extra_header "x-opencode-session: pan-distill-en-zh" \
   --scorer chrf_mbr \
+  --check_must_preserve \
+  --decontam_files data/seeds_pd_smoke/eval_stress_slice_a_ui.jsonl data/seeds_pd_smoke/eval_stress_slice_c_entities.jsonl \
   --output_tsv data/distilled_en_zh.tsv \
   --output_jsonl work/distill_en_zh_ckpt.jsonl \
+  --report_json work/distill_report_en_zh.json \
   --resume
 ```
 
-> 若网关无需自定义 Header，可省略 `--extra_header`；若需更高质量估计，安装 `unbabel-comet` 后将 `--scorer` 切换为 `comet_kiwi` 或 `hybrid`。进程中断后重复执行上述命令，`--resume` 会自动跳过 `--output_jsonl` 中已完成的 `sample_id`。
+> 若网关无需自定义 Header，可省略 `--extra_header`。**商用合规警告**：商用蒸馏请始终使用内置零依赖 `--scorer chrf_mbr`；`wmt22-cometkiwi-da` 为 `CC-BY-NC-SA`（非商用），**严禁用于商用训练数据筛选**；`wmt22-comet-da`（`Apache-2.0`）仅限内部离线评测使用。进程中断后重复执行上述命令，`--resume` 会自动跳过 `--output_jsonl` 中已完成的 `sample_id`。
 
 #### Step 4：Colab T4/L4 三路解码器 A/B/C 淘汰赛（`run_ab_experiment.sh`）
 
@@ -287,7 +333,7 @@ colab run --gpu T4 train.py -- \
 
 #### Step 5：FLORES-200 质量与 INT8 延迟评测（`eval.py`）
 
-在本地 CPU 或验证机上对淘汰赛产出的 Checkpoint 执行统一 BLEU / chrF++ 质量评测与动态 INT8 `batch=1` 吞吐对比：
+`FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集，严禁混入训练集：
 
 ```bash
 # 本地离线冒烟（16 条内置 EN-ZH 样例 + 动态 INT8）
@@ -306,6 +352,18 @@ python3 eval.py \
   --report_json /content/drive/MyDrive/pan/ab_exp_v1/eval/ssru_flores200.json
 ```
 
+#### Step 6：Intel Arc B580 静态 W8A8 导出与 `18 MiB` L2 驻留审计（`export_b580.py`）
+
+面向云端 Intel Arc B580 部署端执行静态 W8A8 校准导出与 L2 Cache 驻留审计（commit `31adba9`）：
+
+```bash
+# 非共享 10L+1L 干跑审计（11.188 MiB，可容纳 8x64 / 16x64，cosine sim 0.999531）
+python3 export_b580.py --dry_run --output_dir work/b580_unshared
+
+# 跨层共享 10L+1L 干跑审计（8.009 MiB，最高可容纳 32x64，cosine sim 0.998815）
+python3 export_b580.py --dry_run --share_enc_layers --output_dir work/b580_shared
+```
+
 ## 目录结构
 
 ```text
@@ -313,22 +371,25 @@ pan/
 ├── README.md                    # 项目总览、架构图、实测基准与一条龙快速上手
 ├── AGENT.md                     # 面向 AI 编程助手的仓库约定、契约与冒烟清单
 ├── requirements.txt             # Python 依赖（核心最小依赖 + 可选分词/语料/蒸馏/评测分组）
-├── prepare_corpus.py            # 源语料清洗、归一化去重、长度分层抽样与 HF datasets 流式拉取
+├── generate_seed_corpus.py      # 零署名多进程种子生成（UI/实体/对话/技术）与 PD 源编排、Stress Slices A/C 切分
+├── prepare_corpus.py            # Q01-Q05 多进程 PD 严格清洗、古英语/OCR 过滤、去重、13-word/20-CJK 去污染与报告
 ├── train_spm.py                 # 16k 双语共享 SentencePiece 词表训练与 NMTConfig ID 契约校验
-├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、RPM 限速、断点续传与 MBR/COMET-Kiwi 重排
+├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、Q06-Q12 校验、断点续传与零依赖 chrf_mbr 重排
 ├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / SSRU / CTC / 2-Step / QATLinear）
 ├── train.py                     # 训练与 QAT 入口（AMP、长度分桶、EMA、Checkpoint 续训）
-├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200、动态 INT8 batch=1 延迟基准）
+├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200 离线隔离评测、动态 INT8 batch=1）
 ├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
+├── export_b580.py               # Intel Arc B580 静态 W8A8 校准导出、18 MiB L2 驻留审计与 OpenVINO 参考
 ├── run_ab_experiment.sh         # 三路解码器 A/B/C 淘汰赛一键编排脚本（--smoke 与正式 Colab 模式）
+├── pan_phase2_colab.ipynb       # Phase 2 Colab GPU 训练、蒸馏与 FLORES-200 评测交互手册
 ├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
 └── docs/
-    ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型与蒸馏/QAT 设计
-    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 引擎）
+    ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型、PD/CC0 合规与蒸馏/QAT 设计
+    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 与 B580 引擎）
 ```
 
 ## 延伸文档与协作
 
-- **深度架构与硬件微架构分析**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详述 GEMM vs GEMV、L2 Cache 驻留、4 核 CPU 线程同步开销及为何放弃多步扩散解码。
-- **分阶段研发路线图（Phase 1–4）**：[docs/ROADMAP.md](docs/ROADMAP.md) — 从 PyTorch 验证、大规模开源蒸馏到原生 Go/C++/WASM 端侧推理引擎的里程碑规划。
+- **深度架构与硬件微架构分析**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详述 GEMM vs GEMV、L2 Cache 驻留、4 核 CPU 线程同步开销、PD/CC0 数据合规策略及为何放弃多步扩散解码。
+- **分阶段研发路线图（Phase 1–4）**：[docs/ROADMAP.md](docs/ROADMAP.md) — 从 PyTorch 验证、零署名 PD/CC0 蒸馏到原生 Go/C++/WASM 端侧推理引擎与 Intel Arc B580 的里程碑规划。
 - **AI 协作与开发约定**：[AGENT.md](AGENT.md) — 供 Coding Agent 快速掌握仓库模块职责、验证命令与修改约束。
