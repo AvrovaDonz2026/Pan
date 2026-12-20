@@ -111,6 +111,7 @@ flowchart LR
 - **纯 Go 零 CGO 引擎（`package pan`）**：`CGO_ENABLED=0` + Plan 9 汇编 SIMD 微核（运行时自动探测 AVX-512 VNNI / AVX2 / ARM64 NEON SDOT 并保留纯 Go 回退）；编码器采用 4 核持久化无锁 `WorkerPool`，`1L-SSRU` 小算子采用单核内联执行；暴露极简流式/单句 API 与可选 HTTP `DynamicBatcher`。
 - **C++20 轻量推理库**：零第三方重依赖，支持 `mmap` 加载 `.pan`，供桌面客户端与移动端（iOS/Android JNI）集成。
 - **WebAssembly SIMD128 产物**：编译为单 `.wasm` + 浏览器 Cache API / OPFS 缓存 `.pan`，支持纯前端离线毫秒级网页与实时字幕翻译。
+- **Intel Arc B580 云端静态 W8A8 引擎（OpenVINO GPU / SYCL + Level Zero）**：面向云端高并发 API 卖 Token 场景（`18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`12 GB` VRAM 多语对常驻）；导出静态 W8A8（含 Tied Embedding 量化，单模型严格 `< 14 MB` 驻留 L2），**服务端关闭句级动态 Shortlist**，改用规整 `16k` 全词表 XMX GEMM + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（宿主机需开启 Resizable BAR）。
 - **黄金数值校验集（`golden_vectors.bin`）**：随导出脚本生成固定测试句的 Encoder 隐藏态、Step-0 Logits 与贪心输出序列，纳入 Go / C++ / WASM 的 CI 回归测试。
 
 ### 定量验收闸门（Gate 4）
@@ -121,3 +122,4 @@ flowchart LR
 | **冷启动与体积红线** | `.pan` 容器元数据开销 **`< 1%`**，整包体积维持 **`10–20 MB`**；`mmap` 加载 + 微核重排冷启动时间 **`< 20 ms`** |
 | **4 核 CPU `batch=1` 延迟（`1L-SSRU`）** | 通用 4 核 x86-64（AVX2/VNNI）与 ARM64（Apple Silicon / NEON SDOT）实测 24-token 句：**吞吐 `> 1,000 tok/s`**，**P50 `< 24 ms`**，**P95 `< 32 ms`** |
 | **4 核 CPU `batch=1` 延迟（`1-Step CTC`）** | 同环境实测 24-token 句：**吞吐 `> 2,000 tok/s`**，**P50 `< 12 ms`**，**P95 `< 18 ms`** |
+| **Intel Arc B580 云端微批吞吐（`1L-SSRU`）** | 静态 W8A8（OpenVINO GPU / Level Zero，全词表 `16k` 无 Shortlist，`batch=32–64`，开启 Resizable BAR）：全模型 `< 14 MB` 驻留 `18 MiB` L2，实测吞吐 **`> 200,000 tok/s`**（目标满载 `500k–1M tok/s`） |

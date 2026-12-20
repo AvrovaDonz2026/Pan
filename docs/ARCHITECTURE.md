@@ -283,3 +283,14 @@ flowchart LR
 4. **3,000 步三路锦标赛与 Step-2 Loss 权重预热（`poc_tournament_3k_*.py` & `poc_refine_fix_*.py`）**：
    - 在 12,000 句训练 / 500 句验证、3,000 步、末段 15% W+A STE QAT 的严格对照下，单线程 CPU `batch=1` 动态 INT8 + Shortlist 实测：`1L-SSRU` 达 `100.00%` EM（`5.35 ms/句`、`2,244 tok/s`）；`1-Step CTC` 达 `99.20%` EM（`2.02 ms/句`、`5,934 tok/s`，**2.65×** 加速）；未加预热的 `2-Step CTC-Refine` 基线（`w_ref=1.0`）仅达 `95.20%` EM（Step 500 仅 `12.00%`），原因在于训练初期 Step-2 噪声梯度经 `h1` 全额反传拖慢了 Step-1 对齐。
    - **修复对照**：硬截断 `h1.detach()` 虽缓解初期拖拽（Step 500 `17.40%`），但切断了中后期 Step-2 对共享 Encoder 的协同监督，Full Vocab QAT-INT8 停在 `89.40%`（Shortlist `98.60%`）；而**保持 `h1` 不断梯度 + 前 30% 将 `refine_loss_weight` 从 `0 → 0.5` 线性预热**（`--refine_loss_weight 0.5 --refine_loss_warmup_ratio 0.30`）在 Step 500 即跳升至 `34.60%`（`+22.60 pp`），Step 3,000 达到 **Full Vocab QAT-INT8 `100.00%` EM / Shortlist QAT-INT8 `99.80%` EM**（FP32 与 PTQ+SL 均为 `100.00%`，`L1=0.0003`、`AdjRep=0.000%`），在保持 `2.65 ms/句`（`4,522 tok/s`，**2.02×** 快于 `1L-SSRU`）的同时全面反超 `1-Step CTC` 并追平自回归质量。
+
+### 5.5 目标部署端矩阵：端侧 CPU L2/L3 vs 云端 Intel Arc B580（`18 MiB` L2）
+
+Pan 明确区分两类硬件缓存部署形态，共享同一训练权重但采用不同的推理图策略：
+
+| 部署形态 | 目标硬件与缓存预算 | 量化与词表策略 | 推理图与批处理策略 |
+| :--- | :--- | :--- | :--- |
+| **端侧即时翻译（Edge）** | 通用 CPU（单核 L2 `1–2 MiB` / L3 `16–36 MiB`，含 13/14 代酷睿共享 LLC） | INT8 权重 + `k=512` 句级 Shortlist（Decoder `0.75 MB` + Shortlist `128 KB` 完整驻留单核 L2） | **`batch=1` 单核绑定**（避免 OpenMP 同步开销）；可选 CTC-Draft + `1L-SSRU` 投机并行验证（`t=4/8` 小 GEMM 提速 `1.92×–2.55×`） |
+| **云端高并发 API（Cloud Token Serving）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，单模型 `7.9–11.8 MB` 严守 `< 14 MB` L2 红线；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
+
+- **扩大版压力测试结论（`poc_scaleup_*.py`，`V=1,024`, 25k/1k, 45% 主从句倒装）**：在长句强重排语对（如 En↔Zh）上，`1L-SSRU` 以 **`95.38%` 1-WER / `34.3%` EM** 断层领先 `1-Step CTC`（`58.72%`）与 `2-Step CTC-Refine`（`Shared 6L` `58.61%`），确立 `1L-SSRU` 为 En↔Zh 绝对生产主力；同时 `--share_enc_layers` 不仅压缩 `33.2%` 参数，还在有限步数下带来 `+15.65 pp` 正则化收益。
