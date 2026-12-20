@@ -168,7 +168,7 @@ def _has_consecutive_ngram_loop(units: Sequence[str], min_n: int = 2, max_n: int
 # ---------------------------------------------------------------------------
 
 _PLACEHOLDER_RE = re.compile(
-    r"(?:%(?:[-+0 #]*\d*(?:\.\d+)?[sdifuxXeEgG])"
+    r"(?:(?<!\d)%(?:[-+0#]*\d*(?:\.\d+)?[sdifuxXeEgG])(?![A-Za-z])"
     r"|\{[A-Za-z_][A-Za-z0-9_]*\}"
     r"|\{[0-9]+\}"
     r"|&[A-Za-z])"
