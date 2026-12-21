@@ -67,3 +67,17 @@ TARGET_NEW=450000 TEACHER_MODEL=Qwen/Qwen2.5-14B-Instruct-AWQ \
 ```
 
 完成后会自动去重合并 `train_full_97k.tsv` → `results_4080/dataset_expansion/train_expanded_full.tsv` 并重建 `shortlist_expanded_k512.json`。
+
+
+## 6. 本地 vLLM 批量 LLM-as-a-Judge 精筛数据集（16 句/批，支持断点续跑）
+
+```bash
+# 筛现有 97k 语料（RTX 4080 本地 vLLM，约 6–10 分钟；自动输出被拒样本供抽检）
+bash pan_repo/autodl_4080/05_llm_filter_4080.sh
+
+# 筛扩增后的 550k 全量语料（默认 acc>=4 & flu>=4 & clean==1）
+INPUT_TSV=results_4080/dataset_expansion/train_expanded_full.tsv MIN_ACC=4 MIN_FLU=4 \
+  bash pan_repo/autodl_4080/05_llm_filter_4080.sh
+```
+
+筛完可不重跑模型、直接改阈值二次切分（复用已保存的 `*_scores.jsonl`，0 秒出结果）。
