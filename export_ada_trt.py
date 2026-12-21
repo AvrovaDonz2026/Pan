@@ -112,6 +112,32 @@ ADA_PROFILES: Dict[str, AdaGPUProfile] = {
         tgp_w="200W",
         recommended_power_limit_w=150,
     ),
+    "4080": AdaGPUProfile(
+        key="4080",
+        name="NVIDIA GeForce RTX 4080 16GB (Desktop AD103)",
+        die="AD103",
+        l2_mib=64.0,
+        max_persist_l2_mib=48.0,
+        int8_tops_sparse=780.0,
+        int8_tops_dense=390.0,
+        vram_gb=16,
+        vram_bw_gbs=716.8,
+        tgp_w="320W",
+        recommended_power_limit_w=220,
+    ),
+    "4080s": AdaGPUProfile(
+        key="4080s",
+        name="NVIDIA GeForce RTX 4080 SUPER 16GB (Desktop AD103)",
+        die="AD103",
+        l2_mib=64.0,
+        max_persist_l2_mib=48.0,
+        int8_tops_sparse=836.0,
+        int8_tops_dense=418.0,
+        vram_gb=16,
+        vram_bw_gbs=736.3,
+        tgp_w="320W",
+        recommended_power_limit_w=220,
+    ),
 }
 
 DEFAULT_ADA_BUCKETS = "8x64,16x64,32x64,64x64,32x128,16x256,64x128"

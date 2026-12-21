@@ -1,0 +1,54 @@
+# Pan DeepThinNMT — AutoDL RTX 4080 测试与完整训练指南
+
+## 1. 解压到高速盘（推荐 `/root/autodl-tmp`）
+
+```bash
+mkdir -p /root/autodl-tmp/pan_4080
+tar -xzf pan-autodl-4080-kit.tar.gz -C /root/autodl-tmp/pan_4080
+cd /root/autodl-tmp/pan_4080
+```
+
+## 2. 一键环境检查与依赖安装（~30 秒）
+
+```bash
+bash pan_repo/autodl_4080/00_setup_autodl.sh
+```
+
+## 3. 实测 Ada SMEM-Fused Triton + 硬件 L2 Pinning + CUDA Graph（~1 分钟）
+
+```bash
+bash pan_repo/autodl_4080/01_bench_smem_4080.sh
+```
+
+该脚本会自动完成：
+1. **数值一致性校验**（`logits_cos_sim`, `top1_match_rate` 对比 PyTorch 原生 `SSRUDecoderLayer`）。
+2. **`batch = 1, 8, 16, 32, 64, 128` 吞吐与延迟对比**：
+   - `Eager FP16`（PyTorch 默认逐算子发射）
+   - `CUDA Graph`（消除 Python/CPU launch 开销）
+   - `Triton SMEM + L2 Pin (16k)`（融合 `RMSNorm+SSRU+Residual`、`RMSNorm+Q_proj`、`RMSNorm+SwiGLU`，权重打包 1.5 MiB 连续 buffer 并硬件钉死在 L2）
+   - `Triton SMEM + L2 Pin + Shortlist k=512`（LM head 压缩至 256 KB，全程 L1/L2 驻留）
+3. **静态 W8A8/FP8 导出与 L2 驻留审计**（同时输出 `4080` 64 MiB L2 与目标 `4070m` 32 MiB L2 的审计报告）。
+
+### 实测 L1 / L2 缓存命中率（Nsight Compute）
+
+```bash
+ncu --metrics l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct,dram__bytes.sum \
+  --kernel-name-base demangled \
+  python3 pan_repo/bench_ada_smem.py \
+    --checkpoint checkpoints/best_weights_only.pt --use_ema \
+    --batches 64 --decode_steps 16 --iters 2 --warmup 1
+```
+
+## 4. 全量 97k 语料完整收敛训练（RTX 4080 BF16 AMP，约 10–15 分钟）
+
+```bash
+bash pan_repo/autodl_4080/02_train_full_4080.sh
+```
+
+训练配置：`10L+1L` Unshared SSRU（`11.19 MiB` W8A8），`batch=128`，`15,000` steps（~20 epochs），`lr=3e-3` cosine warmup，最后 25% 启用 `QAT`（`--qat_start_ratio 0.75`）+ 修复版 `Warmup EMA`，训练完自动跑 `a_ui / b_hard_long / c_entities` 三套评测（GPU + CPU 1-Thread INT8）并导出 `4070m` 与 `4080` 的静态量化包。
+
+如需顺手对比 `8.01 MiB`（2x Shared Encoder）版本在满收敛下的质量差：
+
+```bash
+bash pan_repo/autodl_4080/03_train_shared_ablation_4080.sh
+```
