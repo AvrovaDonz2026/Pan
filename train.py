@@ -297,19 +297,44 @@ def get_cosine_schedule_with_warmup(
 
 
 class ModelEMA:
-    """Exponential Moving Average of model parameters (tracks unique parameter tensors)."""
+    """Exponential Moving Average of model parameters with warmup decay & QAT key sync."""
 
     def __init__(self, model: nn.Module, decay: float = 0.999):
         self.decay = decay
+        self.num_updates: int = 0
         self.shadow: Dict[str, torch.Tensor] = {}
         self.backup: Dict[str, torch.Tensor] = {}
         for name, param in model.named_parameters():
             if param.requires_grad:
                 self.shadow[name] = param.detach().clone()
 
+    def effective_decay(self) -> float:
+        """Warm up decay from ~0.18 -> self.decay so early steps are not stuck near random init."""
+        return min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+
+    def sync_keys(self, model: nn.Module) -> None:
+        """Remap shadow keys if modules were wrapped/unwrapped (e.g., nn.Linear <-> QATLinear)."""
+        new_shadow: Dict[str, torch.Tensor] = {}
+        for name, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name in self.shadow:
+                new_shadow[name] = self.shadow[name]
+            else:
+                alt_plain = name.replace(".linear.", ".")
+                alt_qat = name.rsplit(".", 1)[0] + ".linear." + name.rsplit(".", 1)[-1] if "." in name else name
+                if alt_plain in self.shadow:
+                    new_shadow[name] = self.shadow[alt_plain]
+                elif alt_qat in self.shadow:
+                    new_shadow[name] = self.shadow[alt_qat]
+                else:
+                    new_shadow[name] = param.detach().clone()
+        self.shadow = new_shadow
+
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        d = self.decay
+        self.num_updates += 1
+        d = self.effective_decay()
         for name, param in model.named_parameters():
             if param.requires_grad and name in self.shadow:
                 self.shadow[name].mul_(d).add_(param.detach(), alpha=1.0 - d)
@@ -328,10 +353,11 @@ class ModelEMA:
         self.backup = {}
 
     def state_dict(self) -> Dict[str, object]:
-        return {"decay": self.decay, "shadow": self.shadow}
+        return {"decay": self.decay, "num_updates": self.num_updates, "shadow": self.shadow}
 
     def load_state_dict(self, state: Dict[str, object], device: torch.device) -> None:
         self.decay = float(state.get("decay", self.decay))
+        self.num_updates = int(state.get("num_updates", 0))
         loaded_shadow = state.get("shadow", {})
         if isinstance(loaded_shadow, dict):
             self.shadow = {k: v.to(device) for k, v in loaded_shadow.items()}
@@ -592,7 +618,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--qat_start_ratio",
         type=float,
         default=0.85,
-        help="Fraction of total steps after which to activate QAT when --qat is enabled (default: 0.85 = last 15% low-LR tail; 0.0 = from step 1)",
+        help="Fraction of total steps after which to activate QAT when --qat is enabled (default: 0.85 = last 15%% low-LR tail; 0.0 = from step 1)",
     )
     p.add_argument(
         "--qat_weight_only",
@@ -772,6 +798,8 @@ def main() -> None:
             qat_quantize_activations = bool(resume_ckpt.get("qat_quantize_activations", True))
             qat_mode_label = "Weight+Activation" if qat_quantize_activations else "Weight-only"
         n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+        if ema is not None:
+            ema.sync_keys(model)
         print(
             f"[QAT] Restored {qat_mode_label} STE QAT on {n_qat} Linear layers "
             f"(step={global_step}, lr={scheduler.get_last_lr()[0]:.2e})."
@@ -780,6 +808,8 @@ def main() -> None:
         assert qat_start_step is not None
         if qat_start_step == 0 or global_step >= qat_start_step:
             n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+            if ema is not None:
+                ema.sync_keys(model)
             print(
                 f"[QAT] Activated {qat_mode_label} STE QAT on {n_qat} Linear layers "
                 f"(step={global_step}/{total_steps}, lr={scheduler.get_last_lr()[0]:.2e})."
@@ -820,6 +850,8 @@ def main() -> None:
         for micro_idx, batch in enumerate(train_loader, start=1):
             if args.qat and not model.qat_enabled and qat_start_step is not None and global_step >= qat_start_step:
                 n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+                if ema is not None:
+                    ema.sync_keys(model)
                 lr_now = scheduler.get_last_lr()[0]
                 print(
                     f"[QAT] Activated {qat_mode_label} STE QAT at step {global_step}/{total_steps} "
