@@ -52,3 +52,18 @@ bash pan_repo/autodl_4080/02_train_full_4080.sh
 ```bash
 bash pan_repo/autodl_4080/03_train_shared_ablation_4080.sh
 ```
+
+
+## 5. 零归属权语料扩增（97k → 550k+，本地 RTX 4080 vLLM SeqKD）
+
+```bash
+# 默认拉取 450,000 条严格 Public Domain / CC0 英文源（ArXiv CC0 + US Gov/Caselaw PD + US-PD-Newspapers）
+# 并用本地 Apache-2.0 Qwen2.5-14B-Instruct-AWQ 跑 chrF-MBR + Q12 锚点校验蒸馏（支持断点续跑）
+TARGET_NEW=450000 TEACHER_MODEL=Qwen/Qwen2.5-14B-Instruct-AWQ \
+  bash pan_repo/autodl_4080/04_expand_dataset_4080.sh
+
+# 如需更高吞吐（16GB 显存更宽裕），可换 Apache-2.0 Qwen3-8B-AWQ：
+# TARGET_NEW=450000 TEACHER_MODEL=Qwen/Qwen3-8B-AWQ bash pan_repo/autodl_4080/04_expand_dataset_4080.sh
+```
+
+完成后会自动去重合并 `train_full_97k.tsv` → `results_4080/dataset_expansion/train_expanded_full.tsv` 并重建 `shortlist_expanded_k512.json`。
