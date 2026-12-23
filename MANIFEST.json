@@ -1,0 +1,121 @@
+{
+  "project": "Pan (CeChat/pan)",
+  "repository": "https://github.com/CeChat/pan.git",
+  "git_commit": "3ab442979765d2ba99f4d54cc99c5a6e7bea4482",
+  "git_commit_subject": "fix(train,eval): add --reset_scheduler & auto-epoch bump on resume; default eval --num_threads=1",
+  "license_policy": "Strict CC0-1.0 / US Federal Public Domain (17 U.S.C. 105) / Expired-Copyright Public Domain (Zero Attribution)",
+  "architecture": "10L+1L Unshared SSRU (d=256, n_heads=4, d_ff=512, V=16384 Unigram SPM, high-recall shortlist top_k=64 global_top_k=256)",
+  "artifacts": {
+    "data/eval_slice_a_ui.tsv": {
+      "size_bytes": 29426,
+      "sha256": "582af35cb8be5c4fe75a28a62b9ef4e206b995bec8dd8614c082d8a169de4c5d",
+      "lines": 493
+    },
+    "data/eval_slice_b_hard_long.tsv": {
+      "size_bytes": 402639,
+      "sha256": "fe5cc0c91a5ad50bcccb53aee7a2ecbdaadb0cb11249660981f6c97d6d1c323e",
+      "lines": 497
+    },
+    "data/eval_slice_c_entities.tsv": {
+      "size_bytes": 98981,
+      "sha256": "b121e194d9fdf92620ac590b5aa97496e50703c9db54282ad010cb077106595e",
+      "lines": 500
+    },
+    "data/pan_16k_balanced.model": {
+      "size_bytes": 500369,
+      "sha256": "cf43137bb9182dd2ca9b40a58935c92e2091396939f236e4b5ebd2dad85f4937"
+    },
+    "data/pan_16k_balanced.train_config.json": {
+      "size_bytes": 1930,
+      "sha256": "f66504709ad0deab9496f11ee8c4b7aa40109e53aa5a79af2e03c7a8719c36ab"
+    },
+    "data/pan_16k_balanced.vocab": {
+      "size_bytes": 272397,
+      "sha256": "c7e0ee1ddd7614155d44ceaad1bc6088356651ee1c23ad8429c2e67162d6020f",
+      "lines": 16384
+    },
+    "data/sampling_config_balanced.json": {
+      "size_bytes": 1768,
+      "sha256": "639f1f714df9be74f2111e83df47b9f540ecad686a87a1e20471e75ad4526a39"
+    },
+    "data/shortlist_k512_balanced.json": {
+      "size_bytes": 2387176,
+      "sha256": "e928956fb6127ba212e24e69c3176c03ad314e3352132cad2e882db127647093"
+    },
+    "data/sources/cc0_chat_social_50k.tsv": {
+      "size_bytes": 7512337,
+      "sha256": "6d56be04092cc96c2b5f94edd3fc0634d2c915b7c916059e282d100dd7307a22",
+      "lines": 50286
+    },
+    "data/sources/cc0_en_zh_201k.tsv": {
+      "size_bytes": 58859928,
+      "sha256": "87e3112ee5016ab62f516d42cb28671e47dc000c621686c4fa80b2af674de9ab",
+      "lines": 200665
+    },
+    "data/sources/pd_balanced_100k.tsv": {
+      "size_bytes": 23227632,
+      "sha256": "bfd087d6aaf8f27449d06a9a2cb441550e06755bb1545e2918f468ffbcae3599",
+      "lines": 99083
+    },
+    "data/sources/train_97k_cleaned.tsv": {
+      "size_bytes": 29331636,
+      "sha256": "d8c252ec2a05d669084b6c5193aa042101e670d13ff4b2d1e1f551d24285033d",
+      "lines": 77470
+    },
+    "data/train_balanced_stage1_320k.tsv": {
+      "size_bytes": 78755712,
+      "sha256": "051741d871b5e9d30253499056f619052284c74b271cc53d04ff255801860cdd",
+      "lines": 320000
+    },
+    "data/train_balanced_stage2_anneal_260k.tsv": {
+      "size_bytes": 60813549,
+      "sha256": "3900077673b6c0c100610fbae8735e7896ee335ad17cdd9cd315e488c3a3846b",
+      "lines": 260000
+    },
+    "data/valid_balanced_clean.tsv": {
+      "size_bytes": 443236,
+      "sha256": "617d6aa245437166616c5dc841d310177e390207370648aa737d9c015e969e1f",
+      "lines": 2000
+    },
+    "data/valid_slices/valid_slice_1_ui.tsv": {
+      "size_bytes": 18315,
+      "sha256": "638e86f7471d1dd758ac45775ad381b9055d4ad68153704c4d9b781835f5c819",
+      "lines": 300
+    },
+    "data/valid_slices/valid_slice_2_chat.tsv": {
+      "size_bytes": 54516,
+      "sha256": "9d3399ff344353f924318ac425be668ba51170def7ab6021e5dbe4167f5b8363",
+      "lines": 400
+    },
+    "data/valid_slices/valid_slice_3_ent_cli.tsv": {
+      "size_bytes": 93661,
+      "sha256": "e267ce66f7b87dcf6df35f8a1795f90901f436a6434c425a4c2147a2e5d968db",
+      "lines": 300
+    },
+    "data/valid_slices/valid_slice_4_biz_legal_pd.tsv": {
+      "size_bytes": 158076,
+      "sha256": "175a5ad46c9d6e60006c15377d0e56a9343093599bcfa45f4fea5f283ff3e70a",
+      "lines": 600
+    },
+    "data/valid_slices/valid_slice_5_arxiv.tsv": {
+      "size_bytes": 118668,
+      "sha256": "86ef2d9f7847d57de43bac0d255b9bd3993cb106149c046d6b7964ffb59e30d8",
+      "lines": 400
+    },
+    "scripts/build_spm_and_shortlist.sh": {
+      "size_bytes": 2469,
+      "sha256": "04a16a9a8dae0ad8dac9376b6d9f345d724a3938abc7d8a2956d140b6a1d1142",
+      "lines": 65
+    },
+    "scripts/rebuild_balanced_mix.py": {
+      "size_bytes": 2592,
+      "sha256": "b5016d257a5fbc2eb23a2e5005afda1f380a3e8d7de556449a355e4d25d72dda",
+      "lines": 57
+    },
+    "scripts/train_balanced_429k_4080.sh": {
+      "size_bytes": 5213,
+      "sha256": "eec2e428e61c4ffe0c15c481b7ba78d49589ff0d9276705ee1bd2b5b9873f6d7",
+      "lines": 153
+    }
+  }
+}
