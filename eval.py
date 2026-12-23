@@ -973,7 +973,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup", type=int, default=2, help="Warmup sentences before timing")
     p.add_argument("--comet", action="store_true", help="Compute COMET score if `unbabel-comet` is installed")
     p.add_argument("--comet_model", type=str, default="Unbabel/wmt22-comet-da", help="COMET model name")
-    p.add_argument("--num_threads", type=int, default=4, help="PyTorch CPU intra-op threads")
+    p.add_argument("--num_threads", type=int, default=1, help="PyTorch CPU intra-op threads (default=1 avoids batch=1 OpenMP contention)")
     p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"], help="Target device")
     p.add_argument("--report_json", type=str, default=None, help="Optional path to export structured JSON report")
     p.add_argument("--show_samples", type=int, default=3, help="Number of sample translations to print (0 = none)")

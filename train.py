@@ -630,6 +630,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--save_dir", type=str, default=None, help="Directory to save checkpoints (latest.pt / best.pt)")
     p.add_argument("--save_every", type=int, default=0, help="Save periodic checkpoint every N optimizer steps")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume from")
+    p.add_argument("--reset_scheduler", action="store_true", help="Load model (+EMA) weights only when resuming; reset optimizer, LR scheduler, step, and epoch for Stage-2 annealing")
     p.add_argument("--log_every", type=int, default=20, help="Log step metrics every N optimizer steps")
     p.add_argument("--num_workers", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
@@ -775,19 +776,34 @@ def main() -> None:
     best_loss = float("inf")
     if resume_ckpt is not None:
         model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
-        if "optimizer_state_dict" in resume_ckpt:
-            optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
-        if "scheduler_state_dict" in resume_ckpt:
-            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
         if ema is not None and resume_ckpt.get("ema_state_dict") is not None:
             ema.load_state_dict(resume_ckpt["ema_state_dict"], device=device)
-        global_step = int(resume_ckpt.get("step", 0))
-        start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
-        best_loss = float(resume_ckpt.get("best_loss", float("inf")))
-        # Ensure we still run if user increased epochs or max_steps
-        if start_epoch > args.epochs and args.max_steps == 0:
-            args.epochs = start_epoch
-        print(f"[Resume] Restored state: starting at epoch={start_epoch}, global_step={global_step}, best_loss={best_loss:.4f}")
+        if args.reset_scheduler:
+            global_step = 0
+            start_epoch = 1
+            best_loss = float("inf")
+            if args.max_steps > 0:
+                needed_epochs = math.ceil(args.max_steps / max(1, steps_per_epoch))
+                args.epochs = max(args.epochs, needed_epochs)
+            print(
+                f"[Resume] Loaded model (+EMA) weights with --reset_scheduler: "
+                f"fresh schedule at epoch=1, global_step=0, lr={args.lr:.2e}, max_steps={args.max_steps}, epochs={args.epochs}"
+            )
+        else:
+            if "optimizer_state_dict" in resume_ckpt:
+                optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in resume_ckpt:
+                scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+            global_step = int(resume_ckpt.get("step", 0))
+            start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+            best_loss = float(resume_ckpt.get("best_loss", float("inf")))
+            # Ensure epoch loop runs whenever remaining steps > 0 or user resumed past args.epochs
+            if args.max_steps > 0 and global_step < args.max_steps:
+                needed_epochs = start_epoch + math.ceil((args.max_steps - global_step) / max(1, steps_per_epoch)) - 1
+                args.epochs = max(args.epochs, needed_epochs)
+            elif start_epoch > args.epochs and args.max_steps == 0:
+                args.epochs = start_epoch
+            print(f"[Resume] Restored state: starting at epoch={start_epoch}, global_step={global_step}, best_loss={best_loss:.4f}, epochs={args.epochs}")
 
     # Configure immediate or delayed QAT activation (preserving optimizer/EMA parameter identity)
     qat_quantize_activations = not args.qat_weight_only
