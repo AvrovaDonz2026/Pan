@@ -214,14 +214,21 @@ class SwiGLUFFN(nn.Module):
         return self.w_down(self.dropout(F.silu(gate) * up))
 
 
+def normalize_qk(x: torch.Tensor) -> torch.Tensor:
+    """Unit RMS per head bounds scaled dot products by sqrt(head_dim)."""
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, use_rope: bool = True):
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0, use_rope: bool = True, qk_norm: bool = False):
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.use_rope = use_rope
+        self.qk_norm = qk_norm
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
@@ -238,14 +245,14 @@ class MultiHeadAttention(nn.Module):
     ) -> torch.Tensor:
         b, t_q, d = q_in.shape
         q = self.q_proj(q_in).view(b, t_q, self.n_heads, self.head_dim).transpose(1, 2)
+        if self.qk_norm:
+            q = normalize_qk(q)
 
         if cached_kv is not None:
             k, v = cached_kv
         else:
             src = q_in if kv_in is None else kv_in
-            t_k = src.size(1)
-            k = self.k_proj(src).view(b, t_k, self.n_heads, self.head_dim).transpose(1, 2)
-            v = self.v_proj(src).view(b, t_k, self.n_heads, self.head_dim).transpose(1, 2)
+            k, v = self.project_kv(src)
             if self.use_rope and rope is not None:
                 cos, sin = rope
                 q = apply_rope(q, cos, sin)
@@ -268,6 +275,8 @@ class MultiHeadAttention(nn.Module):
     def project_kv(self, kv_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         b, t_k, _ = kv_in.shape
         k = self.k_proj(kv_in).view(b, t_k, self.n_heads, self.head_dim).transpose(1, 2)
+        if self.qk_norm:
+            k = normalize_qk(k)
         v = self.v_proj(kv_in).view(b, t_k, self.n_heads, self.head_dim).transpose(1, 2)
         return k, v
 
@@ -275,10 +284,10 @@ class MultiHeadAttention(nn.Module):
 class ThinEncoderLayer(nn.Module):
     """Pre-RMSNorm + RoPE Multi-Head Attention + SwiGLU FFN with DeepNorm residual scaling."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, res_scale: float = 1.0, dropout: float = 0.0):
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, res_scale: float = 1.0, dropout: float = 0.0, qk_norm: bool = False):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
-        self.attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=True)
+        self.attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=True, qk_norm=qk_norm)
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLUFFN(d_model, d_ff, dropout=dropout)
         self.res_scale = res_scale
@@ -330,12 +339,12 @@ class SSRU(nn.Module):
 
 
 class SSRUDecoderLayer(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0):
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, qk_norm: bool = False):
         super().__init__()
         self.norm1 = RMSNorm(d_model)
         self.ssru = SSRU(d_model)
         self.norm2 = RMSNorm(d_model)
-        self.cross_attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=False)
+        self.cross_attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=False, qk_norm=qk_norm)
         self.norm3 = RMSNorm(d_model)
         self.ffn = SwiGLUFFN(d_model, d_ff, dropout=dropout)
 
@@ -381,6 +390,7 @@ class NMTConfig:
     eos_id: int = 2
     unk_id: int = 3
     rope_base: float = 10000.0
+    qk_norm: bool = False  # Checkpoints predating QK normalization use unnormalized attention.
 
     def __post_init__(self) -> None:
         if self.decoder_type not in VALID_DECODER_TYPES:
@@ -421,7 +431,7 @@ class DeepThinNMT(nn.Module):
         res_scale = 1.0 / math.sqrt(2.0 * cfg.enc_layers)
         num_unique_enc = (cfg.enc_layers + 1) // 2 if cfg.share_enc_layers else cfg.enc_layers
         self.encoder_layers = nn.ModuleList([
-            ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=res_scale, dropout=cfg.dropout)
+            ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=res_scale, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
             for _ in range(num_unique_enc)
         ])
         self.enc_norm = RMSNorm(cfg.d_model)
@@ -429,26 +439,26 @@ class DeepThinNMT(nn.Module):
         # Switchable Decoder
         if cfg.decoder_type == "ssru":
             self.decoder_layers = nn.ModuleList([
-                SSRUDecoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout)
+                SSRUDecoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
                 for _ in range(cfg.dec_layers)
             ])
         elif cfg.decoder_type == "ctc":
             self.ctc_upsample_proj = nn.Linear(cfg.d_model, cfg.d_model * cfg.ctc_upsample, bias=False)
             self.ctc_layers = nn.ModuleList([
-                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout)
+                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
                 for _ in range(cfg.dec_layers)
             ])
         elif cfg.decoder_type == "ctc_refine":
             # Step 1: Upsample + lightweight bidirectional CTC draft
             self.ctc_upsample_proj = nn.Linear(cfg.d_model, cfg.d_model * cfg.ctc_upsample, bias=False)
             self.ctc_layers = nn.ModuleList([
-                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout)
+                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
                 for _ in range(cfg.dec_layers)
             ])
             # Step 2: Feedback Step 1 draft embeddings + lightweight bidirectional refinement
             self.refine_fuse = nn.Linear(cfg.d_model * 2, cfg.d_model, bias=False)
             self.refine_layers = nn.ModuleList([
-                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout)
+                ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=1.0, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
                 for _ in range(cfg.ctc_refine_layers)
             ])
             self.refine_norm = RMSNorm(cfg.d_model)

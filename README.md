@@ -23,6 +23,8 @@ Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理
 | **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
 | **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出（含 `export_b580.py`） | 直接面向端侧与 B580 INT8 推理引擎定型，收敛更稳 |
 
+> 数值稳定性：由于此前训练出现过 cross-attention 饱和，v2.1 Stage 1 显式启用每头 Q/K RMS 归一化（`--qk_norm`）；Stage 2 从该检查点恢复模型配置，因此会继续使用该归一化。旧 checkpoint 未启用该选项，保持旧行为。
+
 ## 数据合规与评测隔离策略（Zero-Attribution PD / CC0）
 
 Pan 商用训练语料严格采用 **Public Domain / CC0 / 自合成零署名** 路线，不依赖 `OPUS-100` 作为默认商用主语料：

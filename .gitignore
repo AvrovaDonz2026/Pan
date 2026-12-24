@@ -5,5 +5,12 @@ distilled_*.jsonl
 poc_*_results.json
 work/
 seed_corpus_out/
-data/
+# Keep only the new v2.1 package data; old v1 training artifacts remain local-only.
+data/pan_16k_balanced.model
+data/pan_16k_balanced.train_config.json
+data/pan_16k_balanced.vocab
+data/sampling_config_balanced.json
+data/shortlist_k512_balanced.json
+data/train_balanced_stage1_320k.tsv
+data/train_balanced_stage2_anneal_260k.tsv
 runs/

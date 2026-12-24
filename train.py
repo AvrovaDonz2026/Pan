@@ -575,6 +575,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enc_layers", type=int, default=10)
     p.add_argument("--dec_layers", type=int, default=1)
     p.add_argument("--share_enc_layers", action="store_true", help="Share weights every 2 encoder layers")
+    p.add_argument("--qk_norm", action="store_true", help="Normalize queries and keys per head to prevent attention saturation")
     p.add_argument("--ctc_upsample", type=int, default=2)
     p.add_argument("--ctc_refine_layers", type=int, default=1)
     p.add_argument(
@@ -705,6 +706,7 @@ def main() -> None:
             dec_layers=args.dec_layers,
             decoder_type=args.decoder,
             share_enc_layers=args.share_enc_layers,
+            qk_norm=args.qk_norm,
             ctc_upsample=args.ctc_upsample,
             ctc_refine_layers=args.ctc_refine_layers,
             ctc_refine_topk=args.ctc_refine_topk,

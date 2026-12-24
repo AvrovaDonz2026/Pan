@@ -27,6 +27,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from model import normalize_qk
+
 try:
     import triton
     import triton.language as tl
@@ -413,6 +415,7 @@ class AdaSSRUFastDecoder(nn.Module):
         self.d_model = int(cfg.d_model)
         self.n_heads = int(cfg.n_heads)
         self.head_dim = self.d_model // self.n_heads
+        self.qk_norm = cfg.qk_norm
         self.d_ff = int(cfg.d_ff)
         self.vocab_size = int(cfg.vocab_size)
         self.use_triton = bool(use_triton and HAS_TRITON)
@@ -514,6 +517,8 @@ class AdaSSRUFastDecoder(nn.Module):
                 num_warps=4, num_stages=2,
             )
             q = q_flat.view(B, self.n_heads, 1, self.head_dim)
+            if self.qk_norm:
+                q = normalize_qk(q)
             attn = F.scaled_dot_product_attention(q, cached_k, cached_v, dropout_p=0.0)
             attn_flat = attn.view(B, self.d_model)
             x2 = torch.addmm(x1, attn_flat, self.w_o_t)
@@ -539,6 +544,8 @@ class AdaSSRUFastDecoder(nn.Module):
 
         r2 = self._rmsnorm_ref(x1, self.norm2_w, self.eps2)
         q = (r2 @ self.w_q_t).view(B, self.n_heads, 1, self.head_dim)
+        if self.qk_norm:
+            q = normalize_qk(q)
         attn = F.scaled_dot_product_attention(q, cached_k, cached_v, dropout_p=0.0).view(B, self.d_model)
         x2 = x1 + attn @ self.w_o_t
 

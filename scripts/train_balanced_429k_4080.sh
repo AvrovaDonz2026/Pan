@@ -28,6 +28,7 @@ python3 "${REPO_DIR}/train.py" \
   --decoder ssru \
   --d_model 256 \
   --n_heads 4 \
+  --qk_norm \
   --d_ff 512 \
   --enc_layers 10 \
   --dec_layers 1 \
@@ -37,7 +38,7 @@ python3 "${REPO_DIR}/train.py" \
   --grad_accum 1 \
   --epochs 15 \
   --max_steps 25000 \
-  --lr 3e-3 \
+  --lr 5e-4 \
   --warmup_steps 1000 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \
@@ -80,7 +81,7 @@ if [[ "${RUN_STAGE2_ANNEAL:-0}" == "1" ]]; then
     --batch_size 128 \
     --epochs 10 \
     --max_steps 5000 \
-    --lr 5e-4 \
+    --lr 1e-4 \
     --warmup_steps 200 \
     --min_lr_ratio 0.05 \
     --weight_decay 0.01 \

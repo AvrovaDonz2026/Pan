@@ -2,6 +2,8 @@
 
 严格零署名（CC0-1.0 / 美国联邦公有领域 / 过保公有领域）均衡版 Pan Edge NMT（`10L+1L Unshared SSRU, d=256, n_heads=4, d_ff=512, V=16,384, k=512 shortlist`）完整训练与评测套件。
 
+> **v2.1 package:** `data/train_v2_stage1_lex_warmup.tsv` (395k lexical warm-up rows) and `data/train_v2_stage2_natural.tsv` (380k natural-sentence rows), built from a 494,305-pair source pool. The v2.1 tokenizer and shortlist are `data/pan_16k_v2.model` and `data/shortlist_k512_v2.json`. Run both stages and the 5+3 evaluations with `bash scripts/train_v2_two_stage_4080.sh`. Stage 1 enables `--qk_norm` to prevent the cross-attention saturation observed in earlier runs; Stage 2 resumes that checkpoint and inherits the setting.
+
 ## 1. 数据集构成（零泄漏去重后总池 427,504 行）
 
 | 源文件 (`data/sources/`) | 独立行数 | 领域内容 | 版权状态 |
@@ -38,6 +40,8 @@
 - 如需自定义重训：`bash scripts/build_spm_and_shortlist.sh`
 
 ## 5. AutoDL / RTX 4080 一键开训
+
+Stage 1 使用每头 Q/K RMS 归一化（`--qk_norm`）限制注意力分数幅度，峰值学习率 `5e-4`。Stage 2 继承检查点的模型配置，以 `1e-4` 峰值学习率退火。旧检查点默认不启用 Q/K 归一化；要使用新配置请从头训练。
 
 ```bash
 tar -xzf pan-complete-project-429k.tar.gz
