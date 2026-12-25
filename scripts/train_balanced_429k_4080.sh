@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Pan DeepThinNMT — Balanced 429k RTX 4080 Training & 5+3 Domain Slice Evaluation
 # Architecture: 10L+1L Unshared SSRU (d=256, n_heads=4, d_ff=512, V=16,384, high-recall shortlist)
-# Stage 1: 320k balanced epoch (arXiv=21.16%), 25,000 steps (~10 epochs), max_len=192, Late QAT (0.75) + EMA
+# Stage 1: 320k balanced epoch (arXiv=21.16%), 25,000 steps, max_len=192, Late QAT (0.75) + EMA
 # Stage 2 (optional): 260k anneal epoch (arXiv=12.00%), +5,000 steps fresh low-LR schedule (--reset_scheduler)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +35,7 @@ python3 "${REPO_DIR}/train.py" \
   --max_len 192 \
   --dropout 0.05 \
   --batch_size 128 \
+  --max_tokens "${MAX_TOKENS:-4096}" \
   --grad_accum 1 \
   --epochs 15 \
   --max_steps 25000 \
@@ -79,6 +80,7 @@ if [[ "${RUN_STAGE2_ANNEAL:-0}" == "1" ]]; then
     --max_len 192 \
     --dropout 0.05 \
     --batch_size 128 \
+    --max_tokens "${MAX_TOKENS:-4096}" \
     --epochs 10 \
     --max_steps 5000 \
     --lr 1e-4 \

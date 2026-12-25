@@ -7,7 +7,7 @@ Supports:
   - `--mode train` : Real parallel corpus training (TSV / JSONL) with SentencePiece `.model`
                      or zero-dependency automatic fallback to UTF-8 ByteLevelTokenizer.
   - Modern training stack:
-      * LengthBucketSampler
+      * Fixed-sentence or padded-token-budget batches
       * Cosine Warmup LR schedule
       * Label Smoothing (CE for SSRU; optional uniform smoothing for CTC / CTC-Refine)
       * Gradient accumulation (`--grad_accum`)
@@ -22,7 +22,6 @@ Supports:
 from __future__ import annotations
 
 import argparse
-import copy
 import functools
 import json
 import math
@@ -30,6 +29,7 @@ import os
 import random
 import sys
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -160,6 +160,7 @@ class ParallelTextDataset(Dataset):
         src_key: str = "src",
         tgt_key: str = "tgt",
         ctc_upsample: Optional[int] = None,
+        truncate: bool = False,
     ):
         self.pairs: List[Tuple[List[int], List[int]]] = []
         file_path = Path(path)
@@ -167,7 +168,7 @@ class ParallelTextDataset(Dataset):
             raise FileNotFoundError(f"Parallel corpus file not found: {path}")
 
         is_jsonl = file_path.suffix.lower() in {".jsonl", ".json"}
-        skipped = 0
+        skipped = overlong = unalignable = 0
         with file_path.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -188,19 +189,29 @@ class ParallelTextDataset(Dataset):
                     skipped += 1
                     continue
 
-                src_ids = tokenizer.encode(src_txt)[:max_len]
-                tgt_ids = tokenizer.encode(tgt_txt)[:max_len]
+                src_ids = tokenizer.encode(src_txt)
+                tgt_ids = tokenizer.encode(tgt_txt)
+                if max(len(src_ids), len(tgt_ids)) > max_len:
+                    overlong += 1
+                    if not truncate:
+                        continue
+                    src_ids, tgt_ids = src_ids[:max_len], tgt_ids[:max_len]
                 if not src_ids or not tgt_ids:
                     skipped += 1
                     continue
-                if ctc_upsample is not None and len(tgt_ids) > len(src_ids) * ctc_upsample:
-                    # Truncate target to satisfy CTC input_length >= target_length
-                    tgt_ids = tgt_ids[: len(src_ids) * ctc_upsample]
+                if ctc_upsample is not None:
+                    # CTC needs a separating blank between adjacent equal labels.
+                    repeats = sum(a == b for a, b in zip(tgt_ids, tgt_ids[1:]))
+                    if len(tgt_ids) + repeats > len(src_ids) * ctc_upsample:
+                        unalignable += 1
+                        continue
                 self.pairs.append((src_ids, tgt_ids))
 
+        print(f"[Dataset] Loaded {len(self.pairs):,} pairs from {path} "
+              f"(invalid={skipped}, {'truncated' if truncate else 'overlong'}={overlong}, "
+              f"ctc_unalignable={unalignable}).")
         if not self.pairs:
             raise ValueError(f"No valid parallel pairs loaded from {path}")
-        print(f"[Dataset] Loaded {len(self.pairs):,} pairs from {path} (skipped {skipped}).")
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -239,6 +250,63 @@ class LengthBucketSampler(Sampler[List[int]]):
 
     def __len__(self) -> int:
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+
+class TokenBudgetSampler(Sampler[List[int]]):
+    """Bound padded positions per side. Shuffling ties keeps the step count exact."""
+
+    def __init__(self, lengths: List[int], max_tokens: int, shuffle: bool = True, seed: int = 42):
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+        self.buckets: Dict[int, List[int]] = {}
+        for i, length in enumerate(lengths):
+            if not 0 < length <= max_tokens:
+                raise ValueError(f"Sample {i} requires {length} positions, --max_tokens={max_tokens}")
+            self.buckets.setdefault(length, []).append(i)
+        # Longest first: the first row determines a batch's maximum padded length.
+        self.lengths = sorted(self.buckets, reverse=True)
+        ordered = sorted(lengths, reverse=True)
+        self.sizes = []
+        pos = 0
+        while pos < len(ordered):
+            size = min(max_tokens // ordered[pos], len(ordered) - pos)
+            self.sizes.append(size)
+            pos += size
+        # Split a short tail with its neighbour. Both fit the older, longer
+        # bucket's capacity, so no samples are lost and the budget still holds.
+        if len(self.sizes) >= 2 and self.sizes[-1] < self.sizes[-2]:
+            count = sum(self.sizes[-2:])
+            self.sizes[-2:] = [count // 2, count - count // 2]
+
+    def __len__(self) -> int:
+        return len(self.sizes)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        self.epoch += 1
+        indices = []
+        for length in self.lengths:
+            group = self.buckets[length].copy()
+            if self.shuffle:
+                rng.shuffle(group)
+            indices.extend(group)
+        rows = iter(indices)
+        batches = [list(islice(rows, size)) for size in self.sizes]
+        if self.shuffle:
+            rng.shuffle(batches)
+        yield from batches
+
+
+def make_batch_sampler(dataset, cfg: NMTConfig, args, shuffle: bool):
+    if args.max_tokens:
+        lengths = [
+            max(len(s), len(t) + 1) if cfg.decoder_type == "ssru" else len(s) * cfg.ctc_upsample
+            for s, t in dataset
+        ]
+        return TokenBudgetSampler(lengths, args.max_tokens, shuffle, args.seed)
+    lengths = [len(s) + len(t) for s, t in dataset]
+    return LengthBucketSampler(lengths, args.batch_size, shuffle, args.seed)
 
 
 def collate_nmt(
@@ -374,12 +442,17 @@ def compute_ctc_loss(
 ) -> torch.Tensor:
     log_probs = F.log_softmax(logits.float(), dim=-1)  # [B, T_up, V]
     in_lens = (src_lens * ctc_upsample).to(logits.device)
-    loss = ctc_loss_fn(log_probs.transpose(0, 1), tgt_raw, in_lens, tgt_lens.to(logits.device))
+    lengths = tgt_lens.to(logits.device)
+    loss = ctc_loss_fn(log_probs.transpose(0, 1), tgt_raw, in_lens, lengths)
+    if loss.ndim:
+        # reduction="none": normalize the joint NLL by all target tokens.
+        loss = loss.sum() / lengths.sum()
     if label_smoothing > 0.0:
         # Uniform smoothing term over valid upsampled frames
         t_up = log_probs.size(1)
         frame_mask = torch.arange(t_up, device=logits.device).unsqueeze(0) < in_lens.unsqueeze(1)
-        smooth_loss = -(log_probs.mean(dim=-1) * frame_mask).sum() / frame_mask.sum().clamp(min=1)
+        per_pair = -(log_probs.mean(dim=-1) * frame_mask).sum(1) / in_lens.clamp_min(1)
+        smooth_loss = (per_pair * lengths).sum() / lengths.sum()
         loss = (1.0 - label_smoothing) * loss + label_smoothing * smooth_loss
     return loss
 
@@ -406,6 +479,7 @@ def compute_batch_loss(
     refine_loss_weight: float,
     amp_enabled: bool,
     amp_dtype: torch.dtype,
+    log_stats: bool = False,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     src, src_mask, tgt_in, tgt_out, tgt_raw, src_lens, tgt_lens = batch
     src = src.to(device, non_blocking=True)
@@ -419,7 +493,7 @@ def compute_batch_loss(
         if model.cfg.decoder_type == "ssru":
             logits = model.forward_ssru(src, tgt_in, src_mask=src_mask)
             loss = F.cross_entropy(
-                logits.reshape(-1, logits.size(-1)),
+                logits.float().reshape(-1, logits.size(-1)),
                 tgt_out.reshape(-1),
                 ignore_index=model.cfg.pad_id,
                 label_smoothing=label_smoothing,
@@ -438,13 +512,73 @@ def compute_batch_loss(
                 logits2, tgt_raw, src_lens, tgt_lens, model.cfg.ctc_upsample, ctc_loss_fn, label_smoothing
             )
             loss = loss1 + refine_loss_weight * loss2
+            logits = logits2
             metrics["loss_step1"] = float(loss1.detach().item())
             metrics["loss_step2"] = float(loss2.detach().item())
         else:
             raise ValueError(f"Unsupported decoder_type: {model.cfg.decoder_type}")
 
     metrics["loss"] = float(loss.detach().item())
+    if log_stats or not math.isfinite(metrics["loss"]):
+        lo, hi = torch.aminmax(logits.detach())
+        metrics["max_abs_logit"] = max(abs(lo.item()), abs(hi.item()))
     return loss, metrics
+
+
+def active_tokens(batch, cfg: NMTConfig) -> int:
+    # Count on the host before transferring a microbatch to the device.
+    targets = batch[3] if cfg.decoder_type == "ssru" else batch[4]
+    return int(targets.ne(cfg.pad_id).sum().item())
+
+
+def accumulation_windows(loader, cfg: NMTConfig, grad_accum: int):
+    """Buffer only CPU batches so the final partial window is weighted correctly."""
+    batches = iter(loader)
+    while window := list(islice(batches, grad_accum)):
+        counts = [active_tokens(batch, cfg) for batch in window]
+        if not all(counts):
+            raise ValueError("Batch contains no active target tokens")
+        yield window, counts
+
+
+def build_optimizer(model, args, resume_ckpt):
+    # A pre-grouping checkpoint must retain its original parameter order and moments.
+    previous = (resume_ckpt or {}).get("optimizer_state_dict")
+    if previous and not args.reset_scheduler and len(previous["param_groups"]) == 1:
+        return torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    decay, no_decay = [], []
+    for param in model.parameters():  # shared embedding / LM head appears exactly once
+        group = no_decay if param.ndim < 2 or param is model.embed.weight else decay
+        group.append(param)
+    return torch.optim.AdamW(
+        [{"params": decay, "weight_decay": args.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+        lr=args.lr, betas=(0.9, 0.95),
+    )
+
+
+def gradient_norms(model: nn.Module) -> Dict[str, float]:
+    groups: Dict[str, List[torch.Tensor]] = {}
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            continue
+        parts = name.split(".")
+        group = parts[2] if parts[0] == "decoder_layers" else parts[0]
+        groups.setdefault(group, []).append(param.grad.detach().norm())
+    return {key: torch.stack(values).norm().item() for key, values in groups.items()}
+
+
+def record_failure(save_dir, epoch, step, window, metrics, reason):
+    details = {
+        "epoch": epoch, "step": step, "reason": reason, "metrics": metrics,
+        "src_lengths": [batch[5].tolist() for batch in window],
+        "tgt_lengths": [batch[6].tolist() for batch in window],
+    }
+    print(f"[Warning] {reason} at epoch={epoch}, step={step}: {metrics}", flush=True)
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        tmp = save_dir / "failure_forensics.pt.tmp"
+        torch.save(details, tmp)
+        tmp.replace(save_dir / "failure_forensics.pt")
 
 
 def save_checkpoint(
@@ -496,16 +630,19 @@ def evaluate_loader(
     was_training = model.training
     model.eval()
     total_loss = 0.0
-    n_batches = 0
+    total_tokens = 0
     for batch in loader:
         loss, _ = compute_batch_loss(
             model, batch, device, ctc_loss_fn, label_smoothing, refine_loss_weight, amp_enabled, amp_dtype
         )
-        total_loss += float(loss.item())
-        n_batches += 1
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"Non-finite validation loss: {loss.item()}")
+        tokens = active_tokens(batch, model.cfg)
+        total_loss += float(loss.item()) * tokens
+        total_tokens += tokens
     if was_training:
         model.train()
-    return total_loss / max(1, n_batches)
+    return total_loss / max(1, total_tokens)
 
 
 @torch.inference_mode()
@@ -575,7 +712,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enc_layers", type=int, default=10)
     p.add_argument("--dec_layers", type=int, default=1)
     p.add_argument("--share_enc_layers", action="store_true", help="Share weights every 2 encoder layers")
-    p.add_argument("--qk_norm", action="store_true", help="Normalize queries and keys per head to prevent attention saturation")
+    p.add_argument("--qk_norm", action=argparse.BooleanOptionalAction, default=True,
+                   help="Normalize queries and keys per head for new models (default: enabled)")
     p.add_argument("--ctc_upsample", type=int, default=2)
     p.add_argument("--ctc_refine_layers", type=int, default=1)
     p.add_argument(
@@ -584,17 +722,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=4,
         help="Top-k soft probability feedback for ctc_refine Step 2 (1=hard argmax, default=4 detached soft)",
     )
-    p.add_argument("--max_len", type=int, default=256)
+    p.add_argument("--max_len", type=int, default=256, help="Skip pairs exceeding this length on either side")
     p.add_argument("--dropout", type=float, default=0.05)
 
     # Optimization
     p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--max_tokens", "--max-tokens", type=int, default=0,
+                   help="Budget padded positions per side in place of --batch_size (0: fixed sentence count)")
     p.add_argument("--grad_accum", type=int, default=1)
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--max_steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
-    p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight_decay", type=float, default=0.01)
-    p.add_argument("--warmup_steps", type=int, default=20)
+    p.add_argument("--warmup_steps", type=int, default=None, help="Default: warm up for 5%% of scheduled steps")
     p.add_argument("--min_lr_ratio", type=float, default=0.05)
     p.add_argument("--label_smoothing", type=float, default=0.05)
     p.add_argument(
@@ -640,6 +780,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_arg_parser().parse_args()
+    if args.max_tokens < 0 or min(args.max_len, args.batch_size, args.grad_accum, args.epochs) <= 0:
+        raise ValueError("Require max_tokens >= 0 and positive max_len, batch_size, grad_accum and epochs")
+    if not math.isfinite(args.grad_clip) or args.grad_clip <= 0:
+        raise ValueError("--grad_clip must be positive and finite")
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -651,9 +795,17 @@ def main() -> None:
 
     # 1. Load checkpoint metadata early if resuming
     resume_ckpt = None
+    cfg = None
     if args.resume:
         resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         print(f"[Resume] Loaded checkpoint from {args.resume} (step={resume_ckpt.get('step', 0)}, epoch={resume_ckpt.get('epoch', 0)})")
+        if "config" in resume_ckpt:
+            cfg = NMTConfig.from_dict(resume_ckpt["config"])
+            args.decoder = cfg.decoder_type
+            args.ctc_upsample = cfg.ctc_upsample
+            args.qk_norm = cfg.qk_norm
+        if not args.reset_scheduler and args.warmup_steps is None:
+            args.warmup_steps = resume_ckpt.get("args", {}).get("warmup_steps")
 
     # 2. Build dataset & tokenizer
     pad_id, bos_id, eos_id, unk_id = 0, 1, 2, 3
@@ -694,9 +846,7 @@ def main() -> None:
             )
 
     # 3. Build model config & model
-    if resume_ckpt is not None and "config" in resume_ckpt:
-        cfg = NMTConfig.from_dict(resume_ckpt["config"])
-    else:
+    if cfg is None:
         cfg = NMTConfig(
             vocab_size=vocab_size,
             d_model=args.d_model,
@@ -719,6 +869,8 @@ def main() -> None:
         )
 
     model = DeepThinNMT(cfg)
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
 
     size_info = estimate_model_size(model)
     print(
@@ -730,9 +882,8 @@ def main() -> None:
 
     model.to(device)
 
-    # 4. DataLoaders with LengthBucketSampler
-    train_lengths = [len(train_ds[i][0]) + len(train_ds[i][1]) for i in range(len(train_ds))]
-    train_sampler = LengthBucketSampler(train_lengths, batch_size=args.batch_size, shuffle=True, seed=args.seed)
+    # 4. Use the same padding budget for training and validation.
+    train_sampler = make_batch_sampler(train_ds, cfg, args, shuffle=True)
     collate_fn = functools.partial(collate_nmt, pad_id=cfg.pad_id, bos_id=cfg.bos_id, eos_id=cfg.eos_id)
     train_loader = DataLoader(
         train_ds,
@@ -744,8 +895,7 @@ def main() -> None:
 
     valid_loader = None
     if valid_ds is not None:
-        valid_lengths = [len(valid_ds[i][0]) + len(valid_ds[i][1]) for i in range(len(valid_ds))]
-        valid_sampler = LengthBucketSampler(valid_lengths, batch_size=args.batch_size, shuffle=False, seed=args.seed)
+        valid_sampler = make_batch_sampler(valid_ds, cfg, args, shuffle=False)
         valid_loader = DataLoader(
             valid_ds,
             batch_sampler=valid_sampler,
@@ -755,17 +905,21 @@ def main() -> None:
         )
 
     # 5. Optimizer, Scheduler, Scaler, EMA
-    steps_per_epoch = math.ceil(len(train_loader) / max(1, args.grad_accum))
+    steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
+    if args.warmup_steps is None:
+        args.warmup_steps = math.ceil(total_steps * 0.05)
+    print(f"[Train] steps/epoch={steps_per_epoch}, total_steps={total_steps}, "
+          f"max_tokens={args.max_tokens}, warmup={args.warmup_steps}, qk_norm={cfg.qk_norm}")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = build_optimizer(model, args, resume_ckpt)
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
         warmup_steps=args.warmup_steps,
         total_steps=total_steps,
         min_lr_ratio=args.min_lr_ratio,
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if device.type == "cuda" else None
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
     ema_decay = args.ema_decay if args.ema_decay > 0.0 else (0.999 if args.ema else 0.0)
     ema = ModelEMA(model, decay=ema_decay) if ema_decay > 0.0 else None
@@ -777,16 +931,12 @@ def main() -> None:
     start_epoch = 1
     best_loss = float("inf")
     if resume_ckpt is not None:
-        model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
         if ema is not None and resume_ckpt.get("ema_state_dict") is not None:
             ema.load_state_dict(resume_ckpt["ema_state_dict"], device=device)
         if args.reset_scheduler:
             global_step = 0
             start_epoch = 1
             best_loss = float("inf")
-            if args.max_steps > 0:
-                needed_epochs = math.ceil(args.max_steps / max(1, steps_per_epoch))
-                args.epochs = max(args.epochs, needed_epochs)
             print(
                 f"[Resume] Loaded model (+EMA) weights with --reset_scheduler: "
                 f"fresh schedule at epoch=1, global_step=0, lr={args.lr:.2e}, max_steps={args.max_steps}, epochs={args.epochs}"
@@ -800,10 +950,7 @@ def main() -> None:
             start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
             best_loss = float(resume_ckpt.get("best_loss", float("inf")))
             # Ensure epoch loop runs whenever remaining steps > 0 or user resumed past args.epochs
-            if args.max_steps > 0 and global_step < args.max_steps:
-                needed_epochs = start_epoch + math.ceil((args.max_steps - global_step) / max(1, steps_per_epoch)) - 1
-                args.epochs = max(args.epochs, needed_epochs)
-            elif start_epoch > args.epochs and args.max_steps == 0:
+            if start_epoch > args.epochs and args.max_steps == 0:
                 args.epochs = start_epoch
             print(f"[Resume] Restored state: starting at epoch={start_epoch}, global_step={global_step}, best_loss={best_loss:.4f}, epochs={args.epochs}")
 
@@ -851,21 +998,19 @@ def main() -> None:
         )
 
     # 7. Training Loop
-    ctc_loss_fn = nn.CTCLoss(blank=cfg.pad_id, zero_infinity=True)
+    ctc_loss_fn = nn.CTCLoss(blank=cfg.pad_id, reduction="none")
     save_dir = Path(args.save_dir) if args.save_dir else None
-    grad_accum = max(1, args.grad_accum)
     t_start = time.perf_counter()
 
     model.train()
-    stop_training = False
-    for epoch in range(start_epoch, args.epochs + 1):
-        epoch_loss = 0.0
-        epoch_step1_loss = 0.0
-        epoch_step2_loss = 0.0
-        n_micro = 0
-        optimizer.zero_grad(set_to_none=True)
-
-        for micro_idx, batch in enumerate(train_loader, start=1):
+    epoch = start_epoch - 1
+    consecutive_failures = 0
+    while (global_step < args.max_steps if args.max_steps > 0 else epoch < args.epochs):
+        epoch += 1
+        train_sampler.epoch = epoch - 1
+        epoch_sums = {"loss": 0.0, "loss_step1": 0.0, "loss_step2": 0.0}
+        epoch_tokens = 0
+        for window, counts in accumulation_windows(train_loader, cfg, args.grad_accum):
             if args.qat and not model.qat_enabled and qat_start_step is not None and global_step >= qat_start_step:
                 n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
                 if ema is not None:
@@ -883,70 +1028,90 @@ def main() -> None:
                 if cfg.decoder_type == "ctc_refine"
                 else args.refine_loss_weight
             )
-            loss, metrics = compute_batch_loss(
-                model=model,
-                batch=batch,
-                device=device,
-                ctc_loss_fn=ctc_loss_fn,
-                label_smoothing=args.label_smoothing,
-                refine_loss_weight=cur_refine_weight,
-                amp_enabled=amp_enabled,
-                amp_dtype=amp_dtype,
-            )
+            step_tokens = sum(counts)
+            log_step = args.log_every > 0 and (global_step + 1) % args.log_every == 0
+            optimizer.zero_grad(set_to_none=True)
+            metrics = {"loss": 0.0}
+            for batch, count in zip(window, counts):
+                loss, batch_metrics = compute_batch_loss(
+                    model, batch, device, ctc_loss_fn, args.label_smoothing, cur_refine_weight,
+                    amp_enabled, amp_dtype, log_stats=log_step,
+                )
+                if not math.isfinite(batch_metrics["loss"]):
+                    record_failure(save_dir, epoch, global_step, window, batch_metrics, "Non-finite loss")
+                    raise RuntimeError(f"Non-finite loss detected at epoch={epoch}, step={global_step}")
 
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss detected at epoch={epoch}, step={global_step}: {loss.item()}")
-
-            scaled_loss = loss / grad_accum
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(scaled_loss).backward()
-            else:
+                weight = count / step_tokens
+                for key, value in batch_metrics.items():
+                    if key == "max_abs_logit":
+                        metrics[key] = max(metrics.get(key, 0.0), value)
+                    else:
+                        metrics[key] = metrics.get(key, 0.0) + weight * value
+                scaled_loss = loss * weight
+                if scaler is not None:
+                    scaled_loss = scaler.scale(scaled_loss)
                 scaled_loss.backward()
 
-            epoch_loss += metrics["loss"]
-            if "loss_step1" in metrics:
-                epoch_step1_loss += metrics["loss_step1"]
-                epoch_step2_loss += metrics["loss_step2"]
-            n_micro += 1
-
-            is_step_boundary = (micro_idx % grad_accum == 0) or (micro_idx == len(train_loader))
-            if is_step_boundary:
-                if scaler is not None and scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    optimizer.step()
-
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+            if log_step:
+                metrics["gradients"] = gradient_norms(model)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()
+            if not math.isfinite(grad_norm):
+                # Discard the entire window. No model, Adam, LR, EMA or step advance.
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
-                if ema is not None:
-                    ema.update(model)
-                global_step += 1
+                consecutive_failures += 1
+                metrics["grad_norm"] = grad_norm
+                record_failure(save_dir, epoch, global_step, window, metrics, "Non-finite gradient norm")
+                if scaler is not None:
+                    previous_scale = scaler.get_scale()
+                    scaler.update()  # unscale_ recorded the FP16 overflow
+                    if 1 < scaler.get_scale() < previous_scale:
+                        continue
+                if consecutive_failures >= 3:
+                    raise RuntimeError(f"Repeated non-finite gradients at epoch={epoch}, step={global_step}")
+                continue
 
-                if args.log_every > 0 and global_step % args.log_every == 0:
-                    lr_now = scheduler.get_last_lr()[0]
-                    extra = ""
-                    if "loss_step1" in metrics:
-                        extra = f" | l1: {metrics['loss_step1']:.4f} | l2: {metrics['loss_step2']:.4f} | w_ref: {cur_refine_weight:.2f}"
-                    print(
-                        f"    step {global_step:05d} | lr: {lr_now:.2e} | loss: {metrics['loss']:.4f}{extra} | "
-                        f"elapsed: {time.perf_counter() - t_start:.1f}s"
-                    )
+            consecutive_failures = 0
+            lr_now = optimizer.param_groups[0]["lr"]
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            scheduler.step()
+            if ema is not None:
+                ema.update(model)
+            global_step += 1
+            epoch_tokens += step_tokens
+            for key in epoch_sums:
+                epoch_sums[key] += metrics.get(key, 0.0) * step_tokens
 
-                if save_dir is not None and args.save_every > 0 and global_step % args.save_every == 0:
-                    save_checkpoint(
-                        save_dir / f"step_{global_step:06d}.pt",
-                        model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
-                    )
+            if log_step:
+                extra = ""
+                if "loss_step1" in metrics:
+                    extra = f" | l1: {metrics['loss_step1']:.4f} | l2: {metrics['loss_step2']:.4f} | w_ref: {cur_refine_weight:.2f}"
+                groups = " ".join(f"{name}={value:.3g}" for name, value in metrics["gradients"].items())
+                print(
+                    f"    step {global_step:05d} | lr: {lr_now:.2e} | loss: {metrics['loss']:.4f}{extra} | "
+                    f"tokens: {step_tokens} | max_abs_logit: {metrics['max_abs_logit']:.3g} | "
+                    f"grad_norm: {grad_norm:.3g} ({groups}) | elapsed: {time.perf_counter() - t_start:.1f}s"
+                )
 
-                if args.max_steps > 0 and global_step >= args.max_steps:
-                    stop_training = True
-                    break
+            if save_dir is not None and args.save_every > 0 and global_step % args.save_every == 0:
+                save_checkpoint(
+                    save_dir / f"step_{global_step:06d}.pt",
+                    model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
+                )
 
-        avg_train_loss = epoch_loss / max(1, n_micro)
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                break
+
+        if not epoch_tokens:
+            if args.max_steps > 0 or epoch < args.epochs:
+                continue  # Retry in the next epoch without checkpointing a failed epoch.
+            raise RuntimeError(f"No valid optimizer updates in epoch {epoch}")
+        avg_train_loss = epoch_sums["loss"] / epoch_tokens
         eval_metric = avg_train_loss
         val_str = ""
         if valid_loader is not None:
@@ -962,8 +1127,9 @@ def main() -> None:
             val_str = f" | val_loss: {val_loss:.4f}"
 
         refine_str = ""
-        if cfg.decoder_type == "ctc_refine" and n_micro > 0:
-            refine_str = f" (l1={epoch_step1_loss/n_micro:.4f}, l2={epoch_step2_loss/n_micro:.4f})"
+        if cfg.decoder_type == "ctc_refine":
+            refine_str = (f" (l1={epoch_sums['loss_step1']/epoch_tokens:.4f}, "
+                          f"l2={epoch_sums['loss_step2']/epoch_tokens:.4f})")
 
         elapsed = time.perf_counter() - t_start
         lr_now = scheduler.get_last_lr()[0]
@@ -985,9 +1151,6 @@ def main() -> None:
             save_checkpoint(
                 save_dir / "latest.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
             )
-
-        if stop_training:
-            break
 
     if args.mode == "smoke":
         if ema is not None:

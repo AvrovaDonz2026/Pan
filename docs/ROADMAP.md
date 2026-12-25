@@ -1,6 +1,6 @@
 # Pan 研发路线图（Roadmap）
 
-> **文档版本**：v2.1（2026-12-20）｜**适用仓库**：`CeChat/pan`  
+> **文档版本**：v2.1（2026-12-20）｜**适用仓库**：`AvrovaDonz2026/pan`  
 > 本文档定义 Pan 从 CPU 架构验证、**Public Domain / CC0 / 自合成零署名语料管线** 到原生 SIMD 推理引擎与 Intel Arc B580 落地的四个演进阶段。每个阶段均设有**硬性定量验收闸门（Exit Criteria）**——覆盖隔离离线评测质量（`FLORES-200` / `WMT24++` `wmt22-comet-da` / chrF++）、INT8 体积红线与 4 核 CPU `batch=1` P50/P95 延迟——未达标不得进入下一阶段。
 
 ---

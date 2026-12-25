@@ -1,4 +1,8 @@
-# Pan (`CeChat/pan`)
+# Pan
+
+[代码与训练脚本](https://github.com/AvrovaDonz2026/pan) · [mix-v1 权重与分词器](https://huggingface.co/AvrovaDonz/Pan) · [Pan-Pretrain 英中语料](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain)
+
+只做推理时，无需下载训练语料。用 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/pan.git` 获取代码，再按模型卡下载 step 24,000 的 FP32 EMA 权重及配套文件。下表的 INT8 体积是量化结果，不是该检查点的下载大小。
 
 面向端侧 CPU 即时推理的新一代轻量级神经机器翻译（NMT）架构与全链路训练管线。
 
@@ -23,7 +27,7 @@ Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理
 | **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
 | **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出（含 `export_b580.py`） | 直接面向端侧与 B580 INT8 推理引擎定型，收敛更稳 |
 
-> 数值稳定性：由于此前训练出现过 cross-attention 饱和，v2.1 Stage 1 显式启用每头 Q/K RMS 归一化（`--qk_norm`）；Stage 2 从该检查点恢复模型配置，因此会继续使用该归一化。旧 checkpoint 未启用该选项，保持旧行为。
+> `train.py` 新建模型默认启用每头 Q/K RMS 归一化（`--qk_norm`），可用 `--no-qk_norm` 关闭。续训沿用检查点配置，旧检查点缺少该字段时保持关闭。
 
 ## 数据合规与评测隔离策略（Zero-Attribution PD / CC0）
 
@@ -333,6 +337,26 @@ colab run --gpu T4 train.py -- \
   --save_dir checkpoints/pan_10l_ssru
 ```
 
+#### 训练稳定性与批次大小
+
+- 新训练默认峰值学习率为 `5e-4`，预热占总步数的 5%，可用 `--warmup_steps` 覆盖。AdamW 使用 `betas=(0.9, 0.95)`，共享词表、偏置和归一化参数不做权重衰减。继续旧训练会恢复原优化器。切换阶段时用 `--reset_scheduler` 重建优化器和学习率计划。
+- `--max_len` 限制分词后每侧的长度，超长句对整对跳过。CTC 还会排除帧数不足以分隔相邻重复标签的句对。加载日志会列出各类过滤数量。
+- `--max_tokens 4096`（也可写作 `--max-tokens 4096`）按填充后的长度动态分批，替代固定句数。SSRU 每批满足 `B × max(源长, 目标长 + 1) ≤ 4096`，CTC 按上采样后的帧数计算。单条样本超过预算时会报错。默认值 `0` 沿用 `--batch_size`。训练和验证都按有效目标 token 加权，SSRU 计入 EOS。指定 `--max_steps` 后以成功更新次数为准。
+- 429k 和 v2.1 的 4080 脚本默认使用 4096 的预算。可设 `MAX_TOKENS=0` 恢复每批 128 句。v2.1 的 Stage 1、2a、可选 2b 峰值学习率依次为 `5e-4`、`3e-4`、`1e-4`。
+- 训练日志包含有效目标 token 数、最大绝对 logit 和裁剪前的梯度范数。非有限 loss 会立即中止训练。遇到非有限梯度时会丢弃整次累积，保持模型、优化器、EMA 和调度步数不变。指定 `--save_dir` 后可在其中查看最近的 `failure_forensics.pt`。
+
+CPU 回归测试可运行 `python3 -m unittest discover -s tests -v`，无需下载语料。
+
+#### 可选：重配 v2.1 第二阶段语料
+
+保留第一阶段检查点和 v2.1 词表。下面的命令生成 38 万行 `work/mix/stage2.tsv` 和 `mix.json`，不覆盖原训练集。口语占 24%，arXiv 占 20%；W3 只替换 W2 重复抽样的部分。去掉 `--w3` 可构建对照组。`--held_out` 仅用于排除与额外评测集重合的源句。
+
+```bash
+python3 scripts/build_stage2_mix.py --output_dir work/mix \
+  --w3 data/sources/pan_pd_long_news_w3_17k.tsv --held_out "$EVAL_TSV"
+```
+
+将第二阶段 `--train_data` 指向生成的 TSV，使用 `--resume` 加载预热权重并指定 `--reset_scheduler`。对照实验两组均用 `--lr 3e-4 --max_steps 24000 --seed 43 --qat --qat_start_ratio 0.75`。
 #### Step 5：FLORES-200 质量与 INT8 延迟评测（`eval.py`）
 
 `FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集，严禁混入训练集：
@@ -352,6 +376,14 @@ python3 eval.py \
   --tgt_lang zho_Hans \
   --int8 \
   --report_json /content/drive/MyDrive/pan/ab_exp_v1/eval/ssru_flores200.json
+```
+
+**CUDA 单句翻译**：安装 Triton 后，单层 SSRU 可用 `--fast_decode` 捕获编码与解码图。编码器使用 FP32，解码器使用 FP16，QAT 检查点以浮点权重运行，不模拟量化。候选词表按句更新，去掉 `--shortlist` 即使用全词表。CPU、INT8 和 CTC 请沿用默认路径。首次捕获有额外开销，FP16 译文可能与 FP32 不同。
+
+```bash
+python3 eval.py --checkpoint "$CHECKPOINT" --use_ema --device cuda --fast_decode \
+  --spm_model data/pan_16k_v2.model --shortlist data/shortlist_k512_v2.json \
+  --input_tsv data/valid_balanced_clean.tsv --max_new_tokens 192 --report_json fast.json
 ```
 
 #### Step 6：Intel Arc B580 静态 W8A8 导出与 `18 MiB` L2 驻留审计（`export_b580.py`）

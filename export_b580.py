@@ -226,6 +226,7 @@ def build_calibration_batches(
             calib_tsv,
             tokenizer=tokenizer,
             max_len=min(cfg.max_len, seq_len),
+            truncate=True,  # Calibration uses a fixed shape, without a parallel training loss.
         )
         indices = list(range(len(dataset)))
         rng.shuffle(indices)

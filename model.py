@@ -193,13 +193,14 @@ def precompute_rope_cache(
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     # x: [B, H, T, D], cos/sin: [>=T, D/2]
     t = x.size(2)
-    c = cos[:t].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)  # [1, 1, T, D/2]
-    s = sin[:t].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
+    # Rotate in FP32 even when the attention projections run under AMP.
+    c = cos[:t].float()[None, None]
+    s = sin[:t].float()[None, None]
+    x1 = x[..., 0::2].float()
+    x2 = x[..., 1::2].float()
     out1 = x1 * c - x2 * s
     out2 = x1 * s + x2 * c
-    return torch.stack((out1, out2), dim=-1).flatten(-2)
+    return torch.stack((out1, out2), dim=-1).flatten(-2).to(x.dtype)
 
 
 class SwiGLUFFN(nn.Module):
@@ -322,20 +323,22 @@ class SSRU(nn.Module):
         state: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         b, t, d = x.shape
-        u, f_logits = self.proj(x).chunk(2, dim=-1)
+        # Keep the GEMM eligible for AMP. Sigmoid, 1-f and the recurrent
+        # state need FP32 even when an incoming cached state is half precision.
+        u, f_logits = self.proj(x).float().chunk(2, dim=-1)
         f = torch.sigmoid(f_logits)
 
-        c = torch.zeros(b, d, device=x.device, dtype=x.dtype) if state is None else state
+        c = u.new_zeros(b, d) if state is None else state.float()
 
         if t == 1:
             c = f[:, 0] * c + (1.0 - f[:, 0]) * u[:, 0]
-            return c.unsqueeze(1), c
+            return c.unsqueeze(1).to(x.dtype), c
 
         outs = []
         for step in range(t):
             c = f[:, step] * c + (1.0 - f[:, step]) * u[:, step]
             outs.append(c)
-        return torch.stack(outs, dim=1), c
+        return torch.stack(outs, dim=1).to(x.dtype), c
 
 
 class SSRUDecoderLayer(nn.Module):
@@ -494,9 +497,9 @@ class DeepThinNMT(nn.Module):
         return n_layers
 
     def _get_rope(self, seq_len: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
-        if seq_len > self.rope_cos.size(0):
+        if seq_len > self.rope_cos.size(0) or self.rope_cos.dtype != torch.float32:
             cos, sin = precompute_rope_cache(
-                seq_len,
+                max(seq_len, self.rope_cos.size(0)),
                 self.cfg.d_model // self.cfg.n_heads,
                 base=self.cfg.rope_base,
                 device=device,
@@ -508,13 +511,16 @@ class DeepThinNMT(nn.Module):
     def encode(self, src_ids: torch.Tensor, src_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         x = self.embed(src_ids)
         rope = self._get_rope(src_ids.size(1), src_ids.device)
-        if self.cfg.share_enc_layers:
-            for layer_idx in range(self.cfg.enc_layers):
-                layer = self.encoder_layers[layer_idx // 2]
-                x = layer(x, src_mask=src_mask, rope=rope)
-        else:
-            for layer in self.encoder_layers:
-                x = layer(x, src_mask=src_mask, rope=rope)
+        # Key masking alone leaves padded queries active. Keep them out of
+        # subsequent layers' batch-wide activation quantization ranges.
+        padding = ~src_mask.unsqueeze(-1) if src_mask is not None else None
+        if padding is not None:
+            x = x.masked_fill(padding, 0)
+        for i in range(self.cfg.enc_layers):
+            layer = self.encoder_layers[i // 2 if self.cfg.share_enc_layers else i]
+            x = layer(x, src_mask=src_mask, rope=rope)
+            if padding is not None:
+                x = x.masked_fill(padding, 0)
         return self.enc_norm(x)
 
     def forward_ssru(

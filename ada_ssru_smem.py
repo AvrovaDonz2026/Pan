@@ -469,7 +469,6 @@ class AdaSSRUFastDecoder(nn.Module):
         # Tied embedding / LM head (`[V, D]` = 8.0 MiB FP16; fits inside 4080 64 MiB L2 too)
         embed_w = model.embed.weight.detach().to(device=device, dtype=dtype).contiguous()
         self.register_buffer("embed_w", embed_w, persistent=False)
-        self.register_buffer("lm_head_w_t", embed_w.t().contiguous(), persistent=False)
 
     def packed_decoder_bytes(self) -> int:
         return int(self.packed_decoder_weights.numel() * self.packed_decoder_weights.element_size())
@@ -485,6 +484,7 @@ class AdaSSRUFastDecoder(nn.Module):
         ssru_state: torch.Tensor,     # [B, D]
         cached_k: torch.Tensor,       # [B, H, S, Dh]
         cached_v: torch.Tensor,       # [B, H, S, Dh]
+        src_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Execute one 1L-SSRU decode step -> (dec_hidden [B, D], new_ssru_state [B, D])."""
         B = cur_ids.size(0)
@@ -519,7 +519,7 @@ class AdaSSRUFastDecoder(nn.Module):
             q = q_flat.view(B, self.n_heads, 1, self.head_dim)
             if self.qk_norm:
                 q = normalize_qk(q)
-            attn = F.scaled_dot_product_attention(q, cached_k, cached_v, dropout_p=0.0)
+            attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0)
             attn_flat = attn.view(B, self.d_model)
             x2 = torch.addmm(x1, attn_flat, self.w_o_t)
 
@@ -546,7 +546,7 @@ class AdaSSRUFastDecoder(nn.Module):
         q = (r2 @ self.w_q_t).view(B, self.n_heads, 1, self.head_dim)
         if self.qk_norm:
             q = normalize_qk(q)
-        attn = F.scaled_dot_product_attention(q, cached_k, cached_v, dropout_p=0.0).view(B, self.d_model)
+        attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0).view(B, self.d_model)
         x2 = x1 + attn @ self.w_o_t
 
         r3 = self._rmsnorm_ref(x2, self.norm3_w, self.eps3)
@@ -562,8 +562,9 @@ class AdaSSRUFastDecoder(nn.Module):
         cached_k: torch.Tensor,
         cached_v: torch.Tensor,
         shortlist_w_t: Optional[torch.Tensor] = None,  # [D, K]
+        src_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        x3, new_state = self.step_hidden(cur_ids, ssru_state, cached_k, cached_v)
+        x3, new_state = self.step_hidden(cur_ids, ssru_state, cached_k, cached_v, src_mask)
         B = x3.size(0)
         if shortlist_w_t is not None:
             K = shortlist_w_t.size(1)
@@ -638,3 +639,114 @@ class AdaCUDAGraphStepRunner:
                 self.static_state.copy_(self.static_new_state)
         self.stream.synchronize()
         return self.static_cur
+
+
+class AdaSSRUTranslator:
+    """Batch-one inference session. Use one per worker with immutable eval weights."""
+
+    @torch.inference_mode()
+    def __init__(self, model: nn.Module):
+        cfg = model.cfg
+        device = model.embed.weight.device
+        if not HAS_TRITON or device.type != 'cuda':
+            raise ValueError('Fast decoding requires CUDA and Triton')
+        if model.training or model.qat_enabled or cfg.decoder_type != 'ssru' or cfg.dec_layers != 1:
+            raise ValueError('Fast decoding requires an eval-mode 1-layer SSRU without fake quantization')
+        if cfg.d_model not in (64, 128, 256, 512):
+            raise ValueError('Triton RMSNorm requires d_model in 64, 128, 256, 512')
+        self.model = model
+        self.cfg = cfg
+        self.stream = torch.cuda.Stream(device=device)
+        self.stream.wait_stream(torch.cuda.current_stream(device))
+        self.pinner = AdaL2Pinner()
+        self.graphs = {}
+        with torch.cuda.device(device), torch.cuda.stream(self.stream):
+            self.decoder = AdaSSRUFastDecoder(model)
+            self.src = torch.full((1, cfg.max_len), cfg.pad_id, device=device, dtype=torch.long)
+            self.valid = torch.ones_like(self.src, dtype=torch.bool)
+            self.cur = torch.full((1,), cfg.bos_id, device=device, dtype=torch.long)
+            self.state = torch.zeros(1, cfg.d_model, dtype=torch.float16, device=device)
+            self.tokens = torch.empty(8, dtype=torch.long, device=device)
+            self.start, self.encoded, self.end = (torch.cuda.Event(enable_timing=True) for _ in range(3))
+            self.encoder = self._capture(self._encode)
+            self.encoder.replay()  # Populate K/V for the first decoder warmup.
+
+    def __enter__(self):
+        with torch.cuda.device(self.src.device):
+            self.pin_status = self.pinner.pin_tensor(self.decoder.packed_decoder_weights, self.stream)
+        return self
+
+    def __exit__(self, *exc):
+        with torch.cuda.device(self.src.device):
+            self.pinner.reset(self.stream)
+
+    def _capture(self, fn):
+        for _ in range(3):
+            fn()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self.stream):
+            fn()
+        return graph
+
+    def _encode(self):
+        encoded = self.model.encode(self.src, src_mask=self.valid)
+        k, v = self.model.decoder_layers[0].cross_attn.project_kv(encoded)
+        self.k, self.v = k.half(), v.half()
+
+    def _capture_decode(self, capacity):
+        # Static addresses, not static vocabulary: refresh IDs and projection for every sentence.
+        ids = weights = None
+        if capacity:
+            ids = self.cur.new_zeros(capacity)
+            weights = self.state.new_zeros((self.cfg.d_model, capacity))
+
+        def chunk():
+            cur, state = self.cur, self.state
+            for i in range(self.tokens.numel()):
+                logits, state = self.decoder.step_logits(cur, state, self.k, self.v, weights, self.valid)
+                idx = logits.argmax(dim=-1)
+                cur = idx if ids is None else ids.index_select(0, idx)
+                self.tokens[i:i+1].copy_(cur)
+            self.cur.copy_(cur)
+            self.state.copy_(state)
+
+        return self._capture(chunk), ids, weights
+
+    @torch.inference_mode()
+    def translate_greedy(self, src_ids, max_new_tokens=64, shortlist_ids=None):
+        if src_ids.ndim != 2 or src_ids.size(0) != 1 or not 0 < src_ids.size(1) <= self.cfg.max_len:
+            raise ValueError('Expected one nonempty sentence within model max_len')
+        length = src_ids.size(1)
+        n = shortlist_ids.numel() if shortlist_ids is not None else 0
+        capacity = max(1024, 1 << (n - 1).bit_length()) if n else 0
+        device = self.src.device
+        self.stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.device(device), torch.cuda.stream(self.stream):
+            if capacity not in self.graphs:
+                self.graphs[capacity] = self._capture_decode(capacity)
+            graph, ids, weights = self.graphs[capacity]
+            self.start.record()
+            self.src[:, :length].copy_(src_ids)
+            self.valid[:, :length].fill_(True)
+            self.valid[:, length:].fill_(False)
+            self.encoder.replay()
+            self.encoded.record()
+            if n:
+                sl = shortlist_ids.reshape(-1)
+                ids[:n].copy_(sl)
+                # Repeat the first candidate so padding cannot introduce a new winner.
+                ids[n:].copy_(sl[:1])
+                weights.copy_(self.decoder.embed_w.index_select(0, ids).t())
+            self.cur.fill_(self.cfg.bos_id)
+            self.state.zero_()
+            out = []
+            while len(out) < max_new_tokens:
+                graph.replay()
+                chunk = self.tokens.tolist()[:max_new_tokens - len(out)]
+                if self.cfg.eos_id in chunk:
+                    out.extend(chunk[:chunk.index(self.cfg.eos_id)])
+                    break
+                out.extend(chunk)
+            self.end.record()
+            self.end.synchronize()
+            return out, self.start.elapsed_time(self.encoded) / 1000, self.encoded.elapsed_time(self.end) / 1000

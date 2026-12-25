@@ -45,7 +45,7 @@ ncu --metrics l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct,dram__byte
 bash pan_repo/autodl_4080/02_train_full_4080.sh
 ```
 
-训练配置：`10L+1L` Unshared SSRU（`11.19 MiB` W8A8），`batch=128`，`15,000` steps（~20 epochs），`lr=3e-3` cosine warmup，最后 25% 启用 `QAT`（`--qat_start_ratio 0.75`）+ 修复版 `Warmup EMA`，训练完自动跑 `a_ui / b_hard_long / c_entities` 三套评测（GPU + CPU 1-Thread INT8）并导出 `4070m` 与 `4080` 的静态量化包。
+训练配置：`10L+1L` Unshared SSRU（`11.19 MiB` W8A8），`batch=128`，`15,000` steps（~20 epochs），`lr=5e-4` cosine warmup，最后 25% 启用 `QAT`（`--qat_start_ratio 0.75`）+ 修复版 `Warmup EMA`，训练完自动跑 `a_ui / b_hard_long / c_entities` 三套评测（GPU + CPU 1-Thread INT8）并导出 `4070m` 与 `4080` 的静态量化包。
 
 如需顺手对比 `8.01 MiB`（2x Shared Encoder）版本在满收敛下的质量差：
 

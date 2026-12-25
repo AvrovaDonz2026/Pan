@@ -1,8 +1,8 @@
-# AGENT.md — Pan (`CeChat/pan`) 工程协作与执行规范
+# AGENT.md — Pan (`AvrovaDonz2026/pan`) 工程协作与执行规范
 
 > **适用对象**：符合[项目许可条款](LICENSE)的 OpenCode、Command Code、Codex、Antigravity 等 AI Coding Agent 及人类维护者
 >
-> **适用仓库**：`CeChat/pan`（轻量级端侧 CPU 神经机器翻译模型与蒸馏/训练/量化管线）  
+> **适用仓库**：`AvrovaDonz2026/pan`（轻量级端侧 CPU 神经机器翻译模型与蒸馏/训练/量化管线）  
 > **生效日期**：2026-12-15  
 > **执行原则**：本文档为仓库最高优先级工程契约。任何代码修改、参数调整、脚本新增或文档变更，均须先满足本文档的硬性不变量（Invariants）、接口契约（Contracts）与冒烟验收标准（Definition of Done），方可提交或交付。
 
@@ -106,6 +106,8 @@ bash -n run_ab_experiment.sh && test -x run_ab_experiment.sh
 - **通过标准**：退出码 `0`，无语法错误或警告；`run_ab_experiment.sh` 具备可执行权限；检查结束后确保仓库中无未清理的 `__pycache__/`。
 
 ### Step 2：`train.py --mode smoke` 全分支回归（SSRU / CTC / CTC-Refine + QAT + Resume）
+
+可用 `python3 -m unittest discover -s tests -v` 在 CPU 上验证动态分批、非有限梯度、FP32 递归及累积等价性。新训练默认开启 `--qk_norm`，可用 `--no-qk_norm` 关闭。加入 `--max_tokens 4096`（别名 `--max-tokens`）后改用每侧填充位置预算，设为 0 时按 `--batch_size` 分批。
 ```bash
 rm -rf /tmp/pan_ci && mkdir -p /tmp/pan_ci/ckpt_ssru
 
@@ -253,7 +255,7 @@ python3 distill_pipeline.py \
     --batch_size 128 --grad_accum 2 --ema \
     --save_dir /content/drive/MyDrive/pan/ckpts/ssru_10l --save_every 500
   ```
-- CUDA 环境下 `train.py` 会自动选择 BF16（或 FP16 + `GradScaler`），无需额外手写混合精度补丁；两阶段 QAT 微调时，使用 `--resume <fp_best.pt> --qat --lr <lower_lr>` 在最后 10–15% 步数开启伪量化。
+- CUDA 环境下 `train.py` 自动选择 BF16 或 FP16 + `GradScaler`。单独启动低学习率 QAT 微调阶段时，用 `--resume <fp_best.pt> --reset_scheduler --qat --qat_start_ratio 0 --lr 1e-4`。常规续训保留优化器状态。
 - 进行三路解码器同数据对比时，优先通过 `DATA_TSV=... SPM_MODEL=... VAL_TSV=... OUT_DIR=... ./run_ab_experiment.sh` 统一编排基础训练、QAT 微调与 `eval.py` 评测，确保三路超参与数据完全一致。
 
 ### 4.3 严格安全与仓库卫生红线

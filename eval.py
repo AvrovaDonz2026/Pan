@@ -37,6 +37,7 @@ import sys
 import time
 import warnings
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -777,8 +778,10 @@ def run_evaluation(
     warmup: int = 2,
     shortlist: Optional[LexicalShortlist] = None,
     shortlist_max_size: Optional[int] = None,
+    translator=None,
 ) -> Tuple[List[str], Dict[str, Any], List[Dict[str, Any]]]:
     cfg = model.cfg
+    translate = (translator if translator is not None else model).translate_greedy
     eval_device = torch.device("cpu") if next(iter(model.parameters()), torch.empty(0)).device.type == "cpu" else device
 
     # Pre-encode source sentences (keeps tokenization overhead clear from model timing,
@@ -814,7 +817,7 @@ def run_evaluation(
     for i in range(n_warmup):
         src_t = torch.tensor([encoded_srcs[i]], dtype=torch.long, device=eval_device)
         sl_t = _get_shortlist_tensor(encoded_srcs[i])
-        model.translate_greedy(src_t, max_new_tokens=max_new_tokens, shortlist_ids=sl_t)
+        translate(src_t, max_new_tokens=max_new_tokens, shortlist_ids=sl_t)
 
     # Timed batch=1 evaluation loop
     hypotheses: List[str] = []
@@ -833,7 +836,7 @@ def run_evaluation(
             sl_sizes.append(int(sl_t.numel()))
 
         t0 = time.perf_counter()
-        pred_ids, t_enc, t_dec = model.translate_greedy(
+        pred_ids, t_enc, t_dec = translate(
             src_t, max_new_tokens=max_new_tokens, shortlist_ids=sl_t
         )
         t_e2e = time.perf_counter() - t0
@@ -904,6 +907,8 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
     env = report["env"]
 
     quant_str = "INT8 (dynamic)" if m["int8_quantized"] else ("QAT-FP32" if m["qat_enabled_in_ckpt"] else "FP32")
+    if m.get("fast_decode"):
+        quant_str = "FP32 encoder / FP16 Triton + CUDA Graph decoder"
     sl_str = (
         f"Yes (avg {lat['avg_shortlist_size']})"
         if lat.get("avg_shortlist_size") is not None
@@ -946,6 +951,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--shortlist", type=str, default=None, help="Optional lexical shortlist JSON for SSRU/CTC/CTC-Refine decoding")
     p.add_argument("--shortlist_max_size", type=int, default=None, help="Optional cap on per-sentence shortlist size")
     p.add_argument("--int8", action="store_true", help="Apply CPU dynamic INT8 quantization before evaluation")
+    p.add_argument("--fast_decode", action="store_true", help="Use CUDA Graphs and the Triton FP16 1L-SSRU decoder (no fake quantization)")
 
     # Datasets
     p.add_argument("--input_tsv", type=str, default=None, help="Path to 2-column `src\\ttgt` TSV evaluation file")
@@ -1013,17 +1019,33 @@ def main() -> None:
 
     model, model_meta = load_or_build_model(args, tokenizer, device)
 
-    # 2. Run batch=1 inference & latency profiling
-    hypotheses, latency_stats, sample_records = run_evaluation(
-        model=model,
-        tokenizer=tokenizer,
-        pairs=pairs,
-        device=device,
-        max_new_tokens=args.max_new_tokens,
-        warmup=args.warmup,
-        shortlist=shortlist,
-        shortlist_max_size=args.shortlist_max_size,
-    )
+    # 2. Reuse one inference session across warmup and all timed sentences.
+    session = nullcontext(model)
+    if args.fast_decode:
+        if device.type != "cuda":
+            raise ValueError("--fast_decode requires CUDA and cannot be combined with CPU or --int8")
+        from ada_ssru_smem import AdaSSRUTranslator
+
+        if model.qat_enabled:
+            model.unwrap_qat()
+            print("[Fast] Using floating-point weights without QAT simulation.")
+        session = AdaSSRUTranslator(model)
+
+    with session as translator:
+        if args.fast_decode:
+            print(f"[Fast] Triton + CUDA Graph | {translator.pin_status.message}")
+            model_meta.update(fast_decode=True, l2_pin_enabled=translator.pin_status.enabled)
+        hypotheses, latency_stats, sample_records = run_evaluation(
+            model=model,
+            tokenizer=tokenizer,
+            pairs=pairs,
+            device=device,
+            max_new_tokens=args.max_new_tokens,
+            warmup=args.warmup,
+            shortlist=shortlist,
+            shortlist_max_size=args.shortlist_max_size,
+            translator=translator,
+        )
 
     # 3. Compute quality metrics
     sources = [s for s, _ in pairs]

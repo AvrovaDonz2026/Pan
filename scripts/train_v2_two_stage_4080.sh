@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Pan DeepThinNMT v2.1 (494k clean) — Two-Stage RTX 4080 Training & 5+3 Domain Evaluation
 # Architecture: 10L+1L Unshared SSRU (d=256, n_heads=4, d_ff=512, V=16,384 Unigram, High-Recall Shortlist)
-#   Stage 1 (Lexical Warmup): 380k mix (14.5% PD/CC0 lexical anchors + 85.5% balanced sentences), 6,000 steps, lr=2e-3, FP32/BF16 + EMA
-#   Stage 2a (Natural Main + Late QAT): 360k pure natural sentences (0 bare glosses), 24,000 steps, --reset_scheduler, lr=1.5e-3, Late QAT (0.75) + EMA
-#   Stage 2b (Optional Low-LR Polish): RUN_STAGE2B_POLISH=1 for +4,000 steps at lr=3e-4 (QAT active from step 0)
+#   Stage 1 (Lexical Warmup): 395k mix, 6,000 steps, lr=5e-4, FP32/BF16 + EMA
+#   Stage 2a (Natural Main + Late QAT): 380k pure natural sentences (0 bare glosses), 24,000 steps, --reset_scheduler, lr=3e-4, Late QAT (0.75) + EMA
+#   Stage 2b (Optional Low-LR Polish): RUN_STAGE2B_POLISH=1 for +4,000 steps at lr=1e-4 (QAT active from step 0)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -19,7 +19,7 @@ STAGE2B_DIR="${ROOT_DIR}/results_4080/${RUN_NAME}_stage2b_polish"
 mkdir -p "${STAGE1_DIR}" "${STAGE2_DIR}"
 
 echo "================================================================"
-echo " [1/4] Stage 1: Lexical Warmup (380k mix, 6,000 steps, lr=2e-3)"
+echo " [1/4] Stage 1: Lexical Warmup (395k mix, 6,000 steps, lr=5e-4)"
 echo "       Save dir: ${STAGE1_DIR}"
 echo "================================================================"
 python3 "${REPO_DIR}/train.py" \
@@ -37,10 +37,11 @@ python3 "${REPO_DIR}/train.py" \
   --max_len 192 \
   --dropout 0.05 \
   --batch_size 128 \
+  --max_tokens "${MAX_TOKENS:-4096}" \
   --grad_accum 1 \
   --epochs 5 \
   --max_steps 6000 \
-  --lr 2e-3 \
+  --lr 5e-4 \
   --warmup_steps 500 \
   --min_lr_ratio 0.2 \
   --weight_decay 0.01 \
@@ -57,13 +58,17 @@ python3 "${REPO_DIR}/train.py" \
 
 STAGE1_CKPT="${STAGE1_DIR}/best.pt"
 if [[ ! -f "${STAGE1_CKPT}" ]]; then
-  STAGE1_CKPT="${STAGE1_DIR}/best.pt"
+  STAGE1_CKPT="${STAGE1_DIR}/latest.pt"
+fi
+if [[ ! -f "${STAGE1_CKPT}" ]]; then
+  echo "[ERROR] Missing best.pt and latest.pt in ${STAGE1_DIR}" >&2
+  exit 1
 fi
 
 echo ""
 echo "================================================================"
-echo " [2/4] Stage 2a: Pure Natural Main + Late QAT (360k, 24k steps)"
-echo "       Resume  : ${STAGE1_CKPT} (--reset_scheduler, lr=1.5e-3)"
+echo " [2/4] Stage 2a: Pure Natural Main + Late QAT (380k, 24k steps)"
+echo "       Resume  : ${STAGE1_CKPT} (--reset_scheduler, lr=3e-4)"
 echo "       Save dir: ${STAGE2_DIR}"
 echo "================================================================"
 python3 "${REPO_DIR}/train.py" \
@@ -82,10 +87,11 @@ python3 "${REPO_DIR}/train.py" \
   --max_len 192 \
   --dropout 0.05 \
   --batch_size 128 \
+  --max_tokens "${MAX_TOKENS:-4096}" \
   --grad_accum 1 \
   --epochs 15 \
   --max_steps 24000 \
-  --lr 1.5e-3 \
+  --lr 3e-4 \
   --warmup_steps 600 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \
@@ -109,7 +115,7 @@ if [[ "${RUN_STAGE2B_POLISH:-0}" == "1" ]]; then
   mkdir -p "${STAGE2B_DIR}"
   echo ""
   echo "================================================================"
-  echo " [2b/4] Stage 2b: Low-LR QAT Final Polish (+4,000 steps, lr=3e-4)"
+  echo " [2b/4] Stage 2b: Low-LR QAT Final Polish (+4,000 steps, lr=1e-4)"
   echo "================================================================"
   python3 "${REPO_DIR}/train.py" \
     --mode train \
@@ -127,9 +133,10 @@ if [[ "${RUN_STAGE2B_POLISH:-0}" == "1" ]]; then
     --max_len 192 \
     --dropout 0.05 \
     --batch_size 128 \
+    --max_tokens "${MAX_TOKENS:-4096}" \
     --epochs 5 \
     --max_steps 4000 \
-    --lr 3e-4 \
+    --lr 1e-4 \
     --warmup_steps 150 \
     --min_lr_ratio 0.05 \
     --weight_decay 0.01 \

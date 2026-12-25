@@ -33,7 +33,7 @@ python3 "${REPO_DIR}/train.py" \
   --batch_size 128 \
   --grad_accum 1 \
   --max_steps 15000 \
-  --lr 3e-3 \
+  --lr 5e-4 \
   --warmup_steps 600 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \

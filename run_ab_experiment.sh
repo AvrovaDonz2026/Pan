@@ -44,8 +44,8 @@ Optional Tuning Overrides (正式模式):
   QAT_EPOCHS    QAT 微调追加轮数（默认 2）
   BATCH_SIZE    微批大小（默认 128）
   GRAD_ACCUM    梯度累积步数（默认 2）
-  LR            基础训练学习率（默认 3e-3）
-  QAT_LR        QAT 微调学习率（默认 5e-4）
+  LR            基础训练学习率（默认 5e-4）
+  QAT_LR        QAT 微调学习率（默认 1e-4）
   SAVE_EVERY    周期保存步数（默认 500）
   SEED          随机种子（默认 42）
   DECODERS      空格分隔的解码器列表（默认 "ssru ctc ctc_refine"）
@@ -218,11 +218,10 @@ run_formal_mode() {
 
   local epochs="${EPOCHS:-10}"
   local qat_epochs="${QAT_EPOCHS:-2}"
-  local total_qat_epochs=$((epochs + qat_epochs))
   local batch_size="${BATCH_SIZE:-128}"
   local grad_accum="${GRAD_ACCUM:-2}"
-  local lr="${LR:-3e-3}"
-  local qat_lr="${QAT_LR:-5e-4}"
+  local lr="${LR:-5e-4}"
+  local qat_lr="${QAT_LR:-1e-4}"
   local save_every="${SAVE_EVERY:-500}"
   local seed="${SEED:-42}"
   local decoders_str="${DECODERS:-ssru ctc ctc_refine}"
@@ -318,11 +317,13 @@ run_formal_mode() {
       "${arch_args[@]}" \
       --batch_size "${batch_size}" \
       --grad_accum "${grad_accum}" \
-      --epochs "${total_qat_epochs}" \
+      --epochs "${qat_epochs}" \
       --lr "${qat_lr}" \
       --ema \
       --qat \
+      --qat_start_ratio 0.0 \
       --resume "${base_ckpt}" \
+      --reset_scheduler \
       --save_dir "${qat_dir}" \
       --save_every "${save_every}" \
       --seed "${seed}"

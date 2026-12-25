@@ -1,6 +1,6 @@
 # Pan 技术架构白皮书
 
-> **文档版本**：v2.1（2026-12-20）｜**代码基线**：`CeChat/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `shortlist_and_quant.py` / `export_b580.py`）  
+> **文档版本**：v2.1（2026-12-20）｜**代码基线**：`AvrovaDonz2026/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `shortlist_and_quant.py` / `export_b580.py`）  
 > **目标规格**：通用 4 核 CPU、`batch=1` 实时吞吐 **>1,000 tok/s**、单语对 INT8 体积 **10–20 MB**，以 **Public Domain / CC0 / 自合成零署名语料** 与现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
 
 ---
@@ -223,7 +223,7 @@ flowchart LR
 窄宽度模型（`d_model=256`）的 SwiGLU 门控通道容易产生激活离群值，纯离线 PTQ 常造成 `0.5–1.5` COMET 掉点。Pan 在 `model.py` 与 `train.py` 中采用 **BF16/FP16 全量收敛 → 最后 10–15% 步数开启 QAT 尾段微调** 的两阶段策略：
 
 - **权重伪量化（`QATLinear` + STE）**：调用 `model.enable_qat(True)` 后，所有 `nn.Linear` 原地替换为 `QATLinear`（严格保持 `state_dict` 键名不变，且通过对象引用断言 `lm_head.weight is embed.weight` 确保词表共享不被破坏），前向执行 Per-Output-Channel 对称 INT8 伪量化（量化网格 `[-127, 127]`，`scale = max(|W_row|) / 127.0`），反向采用直通估计器（STE）。
-- **激活与敏感算子保护**：端侧推理对线性层输入采用 Per-Token 动态 INT8 量化；`RMSNorm`、RoPE 旋转、`SSRU` 的 `Sigmoid` 遗忘门与残差累加保持 FP32 精度。
+- **激活与敏感算子保护**：当前训练的激活伪量化采用整张量动态 quint8。编码器每层输出都会清零填充位置，减少填充对后续量化范围的影响。RMSNorm 归约、RoPE 旋转、SSRU 遗忘门及递归状态、交叉熵和 CTC 的 log-softmax 使用 FP32。线性投影仍可使用混合精度。
 - **Shortlist 同步量化验证**：在 `translate_ssru_greedy` 与 `shortlist_and_quant.py` 中，被裁剪出的 `[K, 256]` Shortlist 权重子集同样经过逐行对称 INT8 量化，确保训练期假量化、PyTorch 验证与 Phase 4 原生 SIMD 内核之间的数值余弦相似度 `> 0.999`。
 
 ---
