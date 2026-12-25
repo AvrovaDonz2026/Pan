@@ -1,6 +1,7 @@
 # AGENT.md — Pan (`CeChat/pan`) 工程协作与执行规范
 
-> **适用对象**：OpenCode、Command Code、Claude Code、Codex、Antigravity 等 AI Coding Agent 及人类维护者  
+> **适用对象**：符合[项目许可条款](LICENSE)的 OpenCode、Command Code、Codex、Antigravity 等 AI Coding Agent 及人类维护者
+>
 > **适用仓库**：`CeChat/pan`（轻量级端侧 CPU 神经机器翻译模型与蒸馏/训练/量化管线）  
 > **生效日期**：2026-12-15  
 > **执行原则**：本文档为仓库最高优先级工程契约。任何代码修改、参数调整、脚本新增或文档变更，均须先满足本文档的硬性不变量（Invariants）、接口契约（Contracts）与冒烟验收标准（Definition of Done），方可提交或交付。

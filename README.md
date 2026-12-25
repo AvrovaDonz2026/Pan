@@ -395,3 +395,9 @@ pan/
 - **深度架构与硬件微架构分析**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详述 GEMM vs GEMV、L2 Cache 驻留、4 核 CPU 线程同步开销、PD/CC0 数据合规策略及为何放弃多步扩散解码。
 - **分阶段研发路线图（Phase 1–4）**：[docs/ROADMAP.md](docs/ROADMAP.md) — 从 PyTorch 验证、零署名 PD/CC0 蒸馏到原生 Go/C++/WASM 端侧推理引擎与 Intel Arc B580 的里程碑规划。
 - **AI 协作与开发约定**：[AGENT.md](AGENT.md) — 供 Coding Agent 快速掌握仓库模块职责、验证命令与修改约束。
+
+## 许可证
+
+Copyright (c) 2026, CeChat
+
+Pan 采用 [WTFPLNC v1（No Claude）](LICENSE)。除 Anthropic 和 Claude 外，任何人或组织均可自由使用、修改和分发本项目的代码与模型权重，包括用于商业用途。第三方语料和依赖仍遵循各自的许可条款。
