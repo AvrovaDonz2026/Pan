@@ -2,19 +2,31 @@
 
 [代码与训练脚本](https://github.com/AvrovaDonz2026/pan) · [mix-v1 权重与分词器](https://huggingface.co/AvrovaDonz/Pan) · [Pan-Pretrain 英中语料](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain)
 
-只做推理时，无需下载训练语料。用 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/pan.git` 获取代码，再按模型卡下载 step 24,000 的 FP32 EMA 权重及配套文件。下表的 INT8 体积是量化结果，不是该检查点的下载大小。
+Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深编码器和单层 SSRU 解码器，目标是在 4 核 CPU、单请求、`batch=1` 下达到每秒 1,000 个以上的输出 token，INT8 权重控制在 10–20 MB。
 
-面向端侧 CPU 即时推理的新一代轻量级神经机器翻译（NMT）架构与全链路训练管线。
+**使用已发布模型**时，按[模型卡](https://huggingface.co/AvrovaDonz/Pan)下载 `mix-v1` 的 FP32 EMA 权重和配套文件即可，无需训练语料。该基线在 FLORES-200 dev 的 997 句上取得 BLEU 18.02、chrF++ 13.07。只需代码时，可运行 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/Pan.git` 跳过大文件下载。
 
-Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理（`batch=1`）条件下实现 **>1,000 tok/s** 实时吞吐，将完整模型体积控制在 **10–20 MB（INT8）**，并通过**开源合规的多语言 LLM 序列级蒸馏**与 **Public Domain / CC0 / 自合成零署名语料**逼近大模型翻译质量，服务于浏览器扩展、本地桌面客户端及离线边缘设备。
+**准备第二阶段训练数据**时，见[配比与复现指南](docs/STAGE2_MIXES.md)。主组只用原有语料，扩容组纳入全部 172,208 对新合成句，等长组用于比较相同句长和训练预算下的表现。这次重配直接使用已有英中句对，全程未调用教师模型或执行蒸馏。
 
-| 核心维度 | 设计目标 | 当前沙盒 2 核 CPU 实测参考 |
+| 本地配比 | 总行数 | 本批新增句对 | 新增行占比 | 新增目标 token 占比（含 EOS） |
+|---|---:|---:|---:|---:|
+| 主组 `main` | 400,000 | 0 | 0% | 0% |
+| 扩容组 `expanded` | 452,208 | 172,208 | 38.08% | 28.69% |
+| 等长组 `synthetic30` | 400,000 | 120,000 | 30.00% | 22.98% |
+
+三组均通过全量加载和两步 CPU 训练验证。正式训练及翻译质量评测尚未完成，已发布的 `mix-v1` 权重保持不变。
+
+## 工程目标与历史基准
+
+| 核心维度 | 设计目标 | 参考结果与实现 |
 | :--- | :--- | :--- |
 | **INT8 权重体积** | 10–20 MB（`V=16,384`） | **8.50–12.26 MB**（跨层共享低至 **7.88 MB**） |
-| **`batch=1` 端侧吞吐** | 4 核 CPU >1,000 tok/s | 1–2 核即达 **1,704–3,103 tok/s**（`B=32` 达 **11,776 tok/s**） |
+| **`batch=1` 端侧吞吐** | 4 核 CPU >1,000 tok/s | 历史沙盒测试 1,704–3,103 tok/s。吞吐随处理器、线程配置和负载变化 |
 | **云端高并发部署端** | **Intel Arc B580**（`18 MiB` L2 / `233 TOPS` INT8 XMX） | `export_b580.py`（`31adba9`）静态 W8A8：非共享 `10L+1L` = **`11.188 MiB`**（`8x64`/`16x64`，cos `0.999531`）；共享层 = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`） |
-| **语料与蒸馏数据合规性** | 商用零署名（Public Domain / CC0 / 自合成）+ 开源合规 LLM | `generate_seed_corpus.py` + `prepare_corpus.py`（`Q01`–`Q05` `--strict_pd_only`）+ `distill_pipeline.py`（`Q06`–`Q12` `--scorer chrf_mbr`） |
-| **量化友好度** | 端到端 QAT 定型，零后训练大幅掉点 | 44 层 per-channel INT8 QAT 稳定收敛 |
+| **训练语料** | 可追溯的英中平行语料 | [Pan-Pretrain](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain) 提供源文件和清单，配比脚本记录逐行来源及分词长度 |
+| **量化友好度** | 端到端 QAT | 支持按通道模拟 INT8 量化和 EMA |
+
+本次数据检查期间另跑了独立推理基准。Intel Core i5-10310U（8 个逻辑核，4 线程）、PyTorch 2.6.0 CPU、动态 INT8、10 层编码器和 1 层 SSRU、`batch=1`、输入和输出各 24 个 token、`shortlist_k=128` 下，两次测得 407.0 和 499.4 tok/s。与语料重建并行运行时另测得 141.3 tok/s，均低于目标。此项基准使用独立测试输入，无法据此比较三组训练语料。
 
 ## 为什么在 2026 年重做轻量级翻译模型
 
@@ -23,7 +35,7 @@ Pan 的工程目标明确而克制：在通用 4 核 CPU、单请求无批处理
 | 演进维度 | 经典 Bergamot（2019–2021） | Pan（2026） | 工程收益 |
 | :--- | :--- | :--- | :--- |
 | **编码器微架构** | 6 层宽网络（`d=512`）、Post-LN、ReLU | **10–12 层深瘦网络**（`d=256, d_ff=512`）、Pre-RMSNorm + RoPE + SwiGLU + DeepNorm | 同样预算下更深的语义组合能力，权重严格对齐 64B Cache Line 与 SIMD 宽度 |
-| **语料合规与蒸馏** | 传统 NMT 教师 + 单路 Beam 译文 | **PD / CC0 / 自合成零署名源语料** + 开源合规 LLM（如 `GLM-5.3-Flash`）多句 Batch 蒸馏 + `Q01`–`Q12` 清洗 + 零依赖 **`chrf_mbr`** 共识重排 | 商用零署名无版权风险，消除多模态翻译歧义，显著降低小容量学生模型的学习熵 |
+| **第二阶段语料** | 教师模型生成译文 | 已有平行句对与独立发布的八类合成句对 | 保留源文件和原始行号，可在相同长度下比较配比 |
 | **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
 | **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出（含 `export_b580.py`） | 直接面向端侧与 B580 INT8 推理引擎定型，收敛更稳 |
 
@@ -46,38 +58,23 @@ Pan 商用训练语料严格采用 **Public Domain / CC0 / 自合成零署名** 
 
 ## 端到端系统架构
 
-Pan 将零署名语料生成、清洗去污、数据蒸馏、模型训练、量化压缩与多端推理导出打通为一条可断点续传的闭环流水线：
+当前第二阶段实验从已发布的英中平行语料开始。三个配比共用 v2 分词器，训练时分别从同一份第一阶段检查点初始化。
 
 ```mermaid
 flowchart TB
-    subgraph S0["0. 零署名种子语料与 PD 源 (generate_seed_corpus.py)"]
-        Z1["PD/CC0 公共域 (17 U.S.C. § 105 / common_corpus / institutional-books-hl / PRC Art. 5)"] --> Z3["train_seeds.jsonl + 哈希隔离 Stress Slices A & C"]
-        Z2["自合成现代对话 / UI 字符串 / 数值模板"] --> Z3
-    end
-
-    subgraph S1["1. 清洗与去污染 (prepare_corpus.py Q01-Q05)"]
-        Z3 --> P1["--strict_pd_only + 脚本/古英语/OCR 过滤 + 规范化去重"]
-        P1 --> P2["13-word / 20-CJK-char n-gram 去污染 (--decontam_files) + --report_json"]
-    end
-
-    subgraph S2["2. 开源合规蒸馏与 Q06-Q12 提纯 (distill_pipeline.py)"]
-        P2 --> A2["多教师 / GLM-5.3-Flash 多句 JSON Batch 蒸馏 (--batch_sentences 16 --reasoning_effort low)"]
-        A2 --> A3["RPM 限速器 + 增量 JSONL 断点续传 (--resume)"]
-        A3 --> B1["启发式清洗 + Q12 实体/数字/占位符多重集守恒 (--check_must_preserve)"]
-        B1 --> B2["商用零依赖 chrf_mbr 重排与低分过滤 (--scorer chrf_mbr)"]
-        B2 --> B3["低熵伪平行训练集 (TSV / JSONL)"]
-    end
-
-    subgraph S3["3. 深瘦模型训练与量化感知微调 (train.py)"]
-        B3 --> C1["DeepThinEncoder (10-12L, d=256, Pre-RMSNorm / RoPE / SwiGLU / DeepNorm)"]
-        C1 --> C2["三路解码器训练 (1L-SSRU / 1-Step CTC / 2-Step CTC-Refine)"]
-        C2 --> C3["Per-Channel INT8 QAT + EMA 权重平滑"]
-    end
-
-    subgraph S4["4. 词法压缩、端侧推理与 B580 导出"]
-        C3 --> D1["shortlist_and_quant.py: 词法对齐 Shortlist + 动态 INT8 端侧 batch=1 (>1,000 tok/s)"]
-        C3 --> D2["export_b580.py: 静态 W8A8 导出 + Intel Arc B580 18 MiB L2 驻留审计"]
-    end
+    A["Pan-Pretrain 原有八个来源"] --> B["去重、评测隔离、检查分词长度"]
+    B --> C["main · 400,000 行"]
+    C --> D["保留 280,000 行，按源和目标长度替换其余行"]
+    E["八类新合成句对"] --> D
+    D --> F["synthetic30 · 400,000 行"]
+    F --> G["加入剩余 52,208 对并打乱顺序"]
+    G --> H["expanded · 452,208 行"]
+    C --> I["train.py · 第二阶段监督训练"]
+    F --> I
+    H --> I
+    I --> J["eval.py · 翻译质量与推理延迟"]
+    I --> K["shortlist_and_quant.py · INT8 与候选词表"]
+    I --> L["export_b580.py · 静态 W8A8 导出"]
 ```
 
 ## `DeepThinNMT` 模型结构与解码器选型
@@ -169,7 +166,7 @@ pip install sentencepiece datasets openai sacrebleu
 
 ### 2. 1 分钟本地 CPU 冒烟与 INT8 测速
 
-一键跑通**语料准备 → 蒸馏 → 三路解码器 QAT 冒烟训练 → INT8 统一评测**全链路（无需 GPU 与外网）：
+以下命令使用内置样例检查语料处理、模拟接口、三路解码器 QAT 和 INT8 评测。它无需外网或 GPU，输出不参与正式训练。
 
 ```bash
 ./run_ab_experiment.sh --smoke
@@ -210,7 +207,13 @@ python3 shortlist_and_quant.py \
   --shortlist_k 128
 ```
 
-### 3. 一条龙实战闭环（零署名种子生成 → `Q01`–`Q05` 清洗去污 → 16k 词表 → `Q06`–`Q12` 批量蒸馏 → 三路 A/B/C 淘汰赛 → FLORES-200 评测 → B580 导出）
+### 3. 从平行语料开始训练
+
+[第二阶段配比与复现指南](docs/STAGE2_MIXES.md) 包含下载、构建、检查和训练命令。已有英中平行语料和 v2 分词器时，可直接进入监督训练。
+
+### 4. 早期实验工具与评测导出
+
+以下步骤保留早期单语数据实验和各模块的调用方法。当前三组配比均跳过步骤 0–3。
 
 #### Step 0：零署名种子语料生成与 PD 源编排（`generate_seed_corpus.py`）
 
@@ -357,6 +360,11 @@ python3 scripts/build_stage2_mix.py --output_dir work/mix \
 ```
 
 将第二阶段 `--train_data` 指向生成的 TSV，使用 `--resume` 加载预热权重并指定 `--reset_scheduler`。对照实验两组均用 `--lr 3e-4 --max_steps 24000 --seed 43 --qat --qat_start_ratio 0.75`。
+
+#### 第二阶段主语料与八类新合成句对
+
+使用 [`scripts/build_paired_stage2.py`](scripts/build_paired_stage2.py) 从 Pan-Pretrain 构建。通过 `--data_dir` 指定数据目录，`--output_dir` 指定新的输出目录。省略 `--synthetic_dir` 仅生成主组。默认 `--seed 42`，可重复传入 `--held_out` 排除额外评测集。各组输出训练文件 `stage2.tsv` 和逐行来源 `lineage.tsv`，共用一份 `mix.json`。详见[完整命令与校验值](docs/STAGE2_MIXES.md)。
+
 #### Step 5：FLORES-200 质量与 INT8 延迟评测（`eval.py`）
 
 `FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集，严禁混入训练集：
@@ -410,6 +418,7 @@ pan/
 ├── train_spm.py                 # 16k 双语共享 SentencePiece 词表训练与 NMTConfig ID 契约校验
 ├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、Q06-Q12 校验、断点续传与零依赖 chrf_mbr 重排
 ├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / SSRU / CTC / 2-Step / QATLinear）
+├── scripts/build_paired_stage2.py  # 第二阶段主组、扩容组和等长对照组
 ├── train.py                     # 训练与 QAT 入口（AMP、长度分桶、EMA、Checkpoint 续训）
 ├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200 离线隔离评测、动态 INT8 batch=1）
 ├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
@@ -418,6 +427,7 @@ pan/
 ├── pan_phase2_colab.ipynb       # Phase 2 Colab GPU 训练、蒸馏与 FLORES-200 评测交互手册
 ├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
 └── docs/
+    ├── STAGE2_MIXES.md          # 第二阶段配比、复现和训练预算
     ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型、PD/CC0 合规与蒸馏/QAT 设计
     └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 与 B580 引擎）
 ```
