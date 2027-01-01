@@ -464,16 +464,20 @@ def print_analytical_report(
     tgt_len: int = 24,
     shortlist_k: int = 512,
     kernel_launch_us: float = 6.5,
+    vocab_size: int = 16384,
+    d_ff: int = 512,
 ) -> Dict[str, object]:
     print("=" * 100)
-    print("PAN (`DeepThinNMT`, 10L+1L, d=256, h=8, d_ff=512, V=16384) — GPU L2 vs CPU L2/L3 ANALYSIS")
+    print(f"PAN (`DeepThinNMT`, 10L+1L, d=256, h=8, d_ff={d_ff}, V={vocab_size}) — GPU L2 vs CPU L2/L3 ANALYSIS")
     print("=" * 100)
 
     ssru_p = analyze_model_params(
-        DeepThinNMT, NMTConfig, count_unique_parameters, "ssru", shortlist_k=shortlist_k
+        DeepThinNMT, NMTConfig, count_unique_parameters, "ssru",
+        vocab_size=vocab_size, d_ff=d_ff, shortlist_k=shortlist_k,
     )
     ctcr_p = analyze_model_params(
-        DeepThinNMT, NMTConfig, count_unique_parameters, "ctc_refine", shortlist_k=shortlist_k
+        DeepThinNMT, NMTConfig, count_unique_parameters, "ctc_refine",
+        vocab_size=vocab_size, d_ff=d_ff, shortlist_k=shortlist_k,
     )
 
     print("\n[1] EXACT PARAMETER COUNTS & WORKING-SET FOOTPRINT (MiB = 1024^2 bytes)")
@@ -506,7 +510,7 @@ def print_analytical_report(
         for b in batches:
             t_fp16 = analyze_compute_and_traffic(
                 p, p["decoder_type"], batch_size=b, src_len=src_len, tgt_len=tgt_len,
-                shortlist_k=shortlist_k, bytes_per_param=2.0
+                d_ff=d_ff, shortlist_k=shortlist_k, bytes_per_param=2.0
             )
             print(
                 f"{tag:<14} {b:>3} {t_fp16['enc_mflops_per_sent']:>10.2f} {t_fp16['dec_mflops_per_sent']:>10.2f} "
@@ -548,7 +552,7 @@ def print_analytical_report(
             for b in batches:
                 tf = analyze_compute_and_traffic(
                     p, p["decoder_type"], batch_size=b, src_len=src_len, tgt_len=tgt_len,
-                    shortlist_k=shortlist_k, bytes_per_param=2.0
+                    d_ff=d_ff, shortlist_k=shortlist_k, bytes_per_param=2.0
                 )
                 for use_graph in (False, True):
                     if b not in (1, 32, 64) and not use_graph:
@@ -571,7 +575,7 @@ def print_analytical_report(
     print("\n[5] LAUNCH OVERHEAD SENSITIVITY — 1L-SSRU Batch=1 Eager (5.0 - 8.0 us/kernel, ~643 kernels/sent)")
     tf_b1 = analyze_compute_and_traffic(
         ssru_p, "ssru", batch_size=1, src_len=src_len, tgt_len=tgt_len,
-        shortlist_k=shortlist_k, bytes_per_param=2.0
+        d_ff=d_ff, shortlist_k=shortlist_k, bytes_per_param=2.0
     )
     for k_us in (5.0, 6.5, 8.0):
         t_ms = tf_b1["eager_kernels"] * k_us / 1000.0
@@ -659,6 +663,8 @@ def run_cuda_benchmarks(
     shortlist_k: int = 512,
     warmup: int = 20,
     iters: int = 100,
+    vocab_size: int = 16384,
+    d_ff: int = 512,
 ) -> None:
     if not torch.cuda.is_available():
         print("\n[!] CUDA is not available on this host. Skipping live GPU benchmark.")
@@ -680,10 +686,10 @@ def run_cuda_benchmarks(
 
     for decoder_type in ("ssru", "ctc_refine"):
         cfg = NMTConfig(
-            vocab_size=16384,
+            vocab_size=vocab_size,
             d_model=256,
             n_heads=8,
-            d_ff=512,
+            d_ff=d_ff,
             enc_layers=10,
             dec_layers=1,
             decoder_type=decoder_type,
@@ -695,7 +701,7 @@ def run_cuda_benchmarks(
         tag = "1L-SSRU" if decoder_type == "ssru" else "2S-CTC-Refine"
 
         for b in batches:
-            src_ids = torch.randint(4, 16384, (b, src_len), device=device, dtype=torch.long)
+            src_ids = torch.randint(4, vocab_size, (b, src_len), device=device, dtype=torch.long)
             if decoder_type == "ssru":
                 run_fn = _make_ssru_step_fn(model, model.decoder_layers, src_ids, tgt_len, sl_ids)
             else:
@@ -742,6 +748,8 @@ def main() -> None:
     parser.add_argument("--batches", type=str, default="1,8,32,64", help="Comma-separated batch sizes")
     parser.add_argument("--src_len", type=int, default=24)
     parser.add_argument("--tgt_len", type=int, default=24)
+    parser.add_argument("--vocab_size", type=int, default=16384)
+    parser.add_argument("--d_ff", type=int, default=512)
     parser.add_argument("--shortlist_k", type=int, default=512)
     parser.add_argument("--kernel_launch_us", type=float, default=6.5, help="Assumed eager CUDA kernel launch overhead (us)")
     parser.add_argument("--warmup", type=int, default=20)
@@ -761,6 +769,8 @@ def main() -> None:
         tgt_len=args.tgt_len,
         shortlist_k=args.shortlist_k,
         kernel_launch_us=args.kernel_launch_us,
+        vocab_size=args.vocab_size,
+        d_ff=args.d_ff,
     )
 
     if args.save_json:
@@ -778,6 +788,8 @@ def main() -> None:
             shortlist_k=args.shortlist_k,
             warmup=args.warmup,
             iters=args.iters,
+            vocab_size=args.vocab_size,
+            d_ff=args.d_ff,
         )
 
 

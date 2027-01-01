@@ -28,9 +28,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -114,12 +116,130 @@ def validate_id_contract(
 # 2. Input Flattening (Bilingual TSV -> Shared Corpus / Monolingual TXT)
 # ---------------------------------------------------------------------------
 
+_RE_CTRL_ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_RE_PUNCT_RUNS: List[Tuple[re.Pattern[str], str]] = [
+    (re.compile(r"-{3,}"), "--"),
+    (re.compile(r"={3,}"), "=="),
+    (re.compile(r"_{3,}"), "__"),
+    (re.compile(r"\.{4,}"), "..."),
+    (re.compile(r"~{3,}"), "~~"),
+    (re.compile(r"\*{3,}"), "**"),
+    (re.compile(r"`{2,}"), "`"),
+]
+_RE_HORIZ_WS = re.compile(r"[ \t\u3000]+")
+_RE_ASCII_ALPHA = re.compile(r"^[A-Za-z]+$")
+_RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+_RE_NON_WORD_CJK = re.compile(r"^[^\w\u4e00-\u9fff]+$")
+
+
+def clean_text_for_vocab(text: str) -> str:
+    """Sanitize noisy punctuation/control runs for SentencePiece corpus training only."""
+    cleaned = _RE_CTRL_ZERO_WIDTH.sub("", text)
+    for pattern, repl in _RE_PUNCT_RUNS:
+        cleaned = pattern.sub(repl, cleaned)
+    cleaned = _RE_HORIZ_WS.sub(" ", cleaned).strip()
+    return cleaned
+
+
+def audit_vocab(vocab_path: Path) -> Dict[str, Any]:
+    """Inspect a SentencePiece .vocab file and report quality/redundancy metrics."""
+    if not vocab_path.exists():
+        raise FileNotFoundError(f"Vocab file not found: {vocab_path}")
+
+    total_pieces = 0
+    special_pieces = 0
+    byte_fallback = 0
+    ascii_alpha = 0
+    ascii_len_gt_12 = 0
+    ascii_stems: Counter[str] = Counter()
+    cjk_1char = 0
+    cjk_multi = 0
+    cjk_3plus = 0
+    cjk_4plus = 0
+    cjk_dummy_prefix = 0
+    multi_punct_combos = 0
+    other = 0
+
+    sample_multi_punct: List[str] = []
+    sample_cjk_4plus: List[str] = []
+    sample_cjk_dummy_prefix: List[str] = []
+
+    with vocab_path.open("r", encoding="utf-8", errors="replace") as f:
+        for idx, line in enumerate(f):
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            piece = line.split("\t", 1)[0]
+            total_pieces += 1
+
+            if idx < 4 and piece in ("<pad>", "<s>", "</s>", "<unk>"):
+                special_pieces += 1
+                continue
+            if piece.startswith("<0x") and piece.endswith(">") and len(piece) == 6:
+                byte_fallback += 1
+                continue
+
+            raw = piece.lstrip("▁")
+            if not raw:
+                other += 1
+                continue
+
+            if _RE_ASCII_ALPHA.fullmatch(raw):
+                ascii_alpha += 1
+                if len(raw) > 12:
+                    ascii_len_gt_12 += 1
+                ascii_stems[raw.lower()] += 1
+            elif _RE_CJK.search(raw):
+                if len(raw) == 1:
+                    cjk_1char += 1
+                else:
+                    cjk_multi += 1
+                    if len(raw) >= 3:
+                        cjk_3plus += 1
+                    if len(raw) >= 4:
+                        cjk_4plus += 1
+                        if len(sample_cjk_4plus) < 20:
+                            sample_cjk_4plus.append(piece)
+                if piece.startswith("▁"):
+                    cjk_dummy_prefix += 1
+                    if len(sample_cjk_dummy_prefix) < 15:
+                        sample_cjk_dummy_prefix.append(piece)
+            elif len(raw) >= 2 and _RE_NON_WORD_CJK.fullmatch(raw):
+                multi_punct_combos += 1
+                if len(sample_multi_punct) < 20:
+                    sample_multi_punct.append(piece)
+            else:
+                other += 1
+
+    ascii_extra_variants = sum(cnt - 1 for cnt in ascii_stems.values() if cnt > 1)
+    return {
+        "vocab_path": str(vocab_path),
+        "total_pieces": total_pieces,
+        "special_pieces": special_pieces,
+        "byte_fallback": byte_fallback,
+        "ascii_alpha": ascii_alpha,
+        "ascii_len_gt_12": ascii_len_gt_12,
+        "ascii_extra_variants": ascii_extra_variants,
+        "cjk_1char": cjk_1char,
+        "cjk_multi": cjk_multi,
+        "cjk_3plus": cjk_3plus,
+        "cjk_4plus": cjk_4plus,
+        "cjk_dummy_prefix": cjk_dummy_prefix,
+        "multi_punct_combos": multi_punct_combos,
+        "other": other,
+        "sample_multi_punct": sample_multi_punct,
+        "sample_cjk_4plus": sample_cjk_4plus,
+        "sample_cjk_dummy_prefix": sample_cjk_dummy_prefix,
+    }
+
+
 def flatten_inputs_to_corpus(
     input_paths: Sequence[Path],
     output_txt: Optional[Path],
     input_mode: str = "auto",
     src_col: int = 0,
     tgt_col: int = 1,
+    clean_vocab_noise: bool = False,
 ) -> Dict[str, Any]:
     """
     Read one or more TSV/TXT files, auto-splitting bilingual TSV columns into
@@ -131,6 +251,8 @@ def flatten_inputs_to_corpus(
     mono_rows = 0
     emitted_sentences = 0
     total_chars = 0
+    cleaned_lines_modified = 0
+    dropped_empty_after_clean = 0
 
     out_fh = output_txt.open("w", encoding="utf-8") if output_txt is not None else None
     try:
@@ -161,6 +283,14 @@ def flatten_inputs_to_corpus(
                         mono_rows += 1
 
                     for text in fields:
+                        if clean_vocab_noise:
+                            cleaned = clean_text_for_vocab(text)
+                            if cleaned != text:
+                                cleaned_lines_modified += 1
+                            if not cleaned:
+                                dropped_empty_after_clean += 1
+                                continue
+                            text = cleaned
                         emitted_sentences += 1
                         total_chars += len(text)
                         if out_fh is not None:
@@ -176,6 +306,9 @@ def flatten_inputs_to_corpus(
         "monolingual_rows": mono_rows,
         "flattened_training_sentences": emitted_sentences,
         "total_chars": total_chars,
+        "clean_vocab_noise": clean_vocab_noise,
+        "cleaned_lines_modified": cleaned_lines_modified,
+        "dropped_empty_after_clean": dropped_empty_after_clean,
     }
 
 
@@ -200,6 +333,10 @@ def build_spm_train_kwargs(args: argparse.Namespace, corpus_path: str) -> Dict[s
         "eos_piece": "</s>",
         "unk_piece": "<unk>",
         "split_digits": args.split_digits,
+        "split_by_unicode_script": args.split_by_unicode_script,
+        "split_by_number": args.split_by_number,
+        "add_dummy_prefix": args.add_dummy_prefix,
+        "max_sentencepiece_length": args.max_sentencepiece_length,
         "normalization_rule_name": args.normalization_rule_name,
         "input_sentence_size": args.input_sentence_size,
         "shuffle_input_sentence": True,
@@ -287,8 +424,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=Path,
         nargs="+",
         action="extend",
-        required=True,
+        required=False,
         help="Input bilingual TSV or monolingual TXT file(s)",
+    )
+    p.add_argument(
+        "--audit_vocab",
+        type=Path,
+        default=None,
+        help="Standalone mode: inspect an existing .vocab file and print quality/redundancy metrics",
     )
     p.add_argument("--input_mode", choices=["auto", "tsv", "mono"], default="auto", help="Input parsing mode")
     p.add_argument("--src_col", type=int, default=0, help="Source column index when reading TSV (default: 0)")
@@ -310,6 +453,36 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Split digits into individual tokens (default: enabled)",
+    )
+    p.add_argument(
+        "--split_by_unicode_script",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split pieces at Unicode script boundaries (default: enabled)",
+    )
+    p.add_argument(
+        "--split_by_number",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split pieces at number boundaries (default: enabled)",
+    )
+    p.add_argument(
+        "--add_dummy_prefix",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prepend dummy whitespace prefix to text (default: enabled)",
+    )
+    p.add_argument(
+        "--max_sentencepiece_length",
+        type=int,
+        default=16,
+        help="Maximum character length of a SentencePiece token (default: 16; must be >= 2)",
+    )
+    p.add_argument(
+        "--clean_vocab_noise",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Collapse repeated punctuation/layout runs and strip control chars during corpus flattening",
     )
     p.add_argument("--normalization_rule_name", type=str, default="nmt_nfkc", help="SentencePiece normalization rule")
     p.add_argument("--input_sentence_size", type=int, default=2_000_000, help="Max sentences sampled by SentencePiece")
@@ -341,6 +514,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     t0 = time.perf_counter()
 
+    # 0. Standalone vocab audit mode (pure stdlib; works without torch/sentencepiece)
+    if args.audit_vocab is not None and not args.input:
+        report = audit_vocab(args.audit_vocab)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.input:
+        print("Error: --input is required unless running standalone --audit_vocab.", file=sys.stderr)
+        return 2
+
     # 1. Load & validate NMTConfig ID contract
     contract, contract_src = load_nmt_contract()
     contract_ok, contract_errors = validate_id_contract(
@@ -359,6 +542,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.vocab_size < 64:
         print(f"Error: --vocab_size ({args.vocab_size}) is too small (minimum 64).", file=sys.stderr)
+        return 2
+    if args.max_sentencepiece_length < 2:
+        print(
+            f"Error: --max_sentencepiece_length ({args.max_sentencepiece_length}) must be >= 2.",
+            file=sys.stderr,
+        )
         return 2
     if not (0.5 <= args.character_coverage <= 1.0):
         print(f"Error: --character_coverage ({args.character_coverage}) must be in [0.5, 1.0].", file=sys.stderr)
@@ -384,6 +573,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_mode=args.input_mode,
             src_col=args.src_col,
             tgt_col=args.tgt_col,
+            clean_vocab_noise=args.clean_vocab_noise,
         )
         spm_kwargs = build_spm_train_kwargs(args, corpus_path="<flattened_temp_corpus.txt>")
 
@@ -457,6 +647,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_mode=args.input_mode,
             src_col=args.src_col,
             tgt_col=args.tgt_col,
+            clean_vocab_noise=args.clean_vocab_noise,
         )
         if input_stats["flattened_training_sentences"] == 0:
             print("Error: No non-empty training sentences found in --input.", file=sys.stderr)
@@ -474,6 +665,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         byte_fallback=args.byte_fallback,
         hard_vocab_limit=args.hard_vocab_limit,
     )
+    vocab_audit = audit_vocab(vocab_file)
 
     config_payload = {
         "mode": "train",
@@ -482,6 +674,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "input_stats": input_stats,
         "spm_train_kwargs": {k: v for k, v in spm_kwargs.items() if k != "input"},
         "verification_report": report,
+        "vocab_audit": vocab_audit,
     }
     config_json_path.write_text(json.dumps(config_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     elapsed = time.perf_counter() - t0
@@ -493,6 +686,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"{json.dumps(report['actual_special_ids'])} ({json.dumps(report['actual_special_pieces'])})"
     )
     print(f"Vocab Size      : {report['vocab_size']} (model_type={args.model_type}, byte_fallback={args.byte_fallback})")
+    print(
+        f"Vocab Audit     : ascii={vocab_audit['ascii_alpha']} (len>12={vocab_audit['ascii_len_gt_12']}, "
+        f"extra_var={vocab_audit['ascii_extra_variants']}), "
+        f"cjk_1={vocab_audit['cjk_1char']}, cjk_multi={vocab_audit['cjk_multi']} "
+        f"(3+={vocab_audit['cjk_3plus']}, 4+={vocab_audit['cjk_4plus']}, dummy={vocab_audit['cjk_dummy_prefix']}), "
+        f"multi_punct={vocab_audit['multi_punct_combos']}, byte_fb={vocab_audit['byte_fallback']}"
+    )
     print(f"Smoke Checks    : {json.dumps(report['smoke_checks'], ensure_ascii=False)}")
     print(f"Config Exported : {config_json_path} | Elapsed: {elapsed:.4f}s")
 
