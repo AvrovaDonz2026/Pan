@@ -1,6 +1,6 @@
 # Pan 技术架构白皮书
 
-> **文档版本**：v2.2（2027-01-01）｜**代码基线**：`AvrovaDonz2026/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `eval.py` / `shortlist_and_quant.py` / `export_b580.py` / `ada_ssru_smem.py` / `export_ada_trt.py` / `bench_ada_smem.py` / `bench_gpu_l2.py`）  
+> **文档版本**：v2.2（2027-01-01）｜**代码基线**：`AvrovaDonz2026/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `eval.py` / `shortlist_and_quant.py` / `ada_ssru_smem.py` / `bench_ada_smem.py` / `bench_gpu_l2.py`）  
 > **目标规格**：通用 4 核 CPU、`batch=1` 实时吞吐 **>1,000 tok/s**、单语对 INT8 体积 **10–20 MB**，以 **Public Domain / CC0 / 自合成零署名语料** 与现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
 
 ---
@@ -225,10 +225,10 @@ flowchart LR
 窄宽度模型（`d_model=256`）的 SwiGLU 门控通道容易产生激活离群值，纯离线 PTQ 常造成 `0.5–1.5` COMET 掉点。Pan 在 `model.py` 与 `train.py` 中采用 **BF16/FP16 全量收敛 → 最后 10–15% 步数开启 QAT 尾段微调** 的两阶段策略：
 
 - **权重伪量化（`QATLinear` + STE）**：调用 `model.enable_qat(True)` 后，所有 `nn.Linear` 原地替换为 `QATLinear`（严格保持 `state_dict` 键名不变，且通过对象引用断言 `lm_head.weight is embed.weight` 确保词表共享不被破坏），前向执行 Per-Output-Channel 对称 INT8 伪量化（量化网格 `[-127, 127]`，`scale = max(|W_row|) / 127.0`），反向采用直通估计器（STE）。
-- **激活与敏感算子保护**：新模型按 token 的最后一维独立计算动态 quint8 范围，保留零点和 STE；旧检查点沿用整张量范围。PyTorch Dynamic INT8 和 B580 静态校准仍按各自后端量化，不等同于训练时逐 token 伪量化。编码器逐层清零填充位置。RMSNorm 归约、RoPE、SSRU 门控和递归状态、交叉熵及 CTC log-softmax 使用 FP32。
+- **激活与敏感算子保护**：新模型按 token 的最后一维独立计算动态 quint8 范围，保留零点和 STE；旧检查点沿用整张量范围。PyTorch Dynamic INT8 仍按对应后端量化，不等同于训练时逐 token 伪量化。编码器逐层清零填充位置。RMSNorm 归约、RoPE、SSRU 门控和递归状态、交叉熵及 CTC log-softmax 使用 FP32。
 - **SSRU**：候选更新为 `u / sqrt(1 + mean(u²))`，逐 token 计算；每层的递归、交叉注意力和 FFN 三个残差分支均乘 `1/sqrt(3 × dec_layers)`，不缩放缓存状态。编码器仍按 `1/sqrt(2 × enc_layers)` 缩放。
 - **温度和绑定词表**：QK 归一化后仅对 Q 乘每头可学习增益（初始 1，限制在 `[0.25, 4]`），兼容缓存 K/V。输出投影对已经归一化的隐藏态使用 `γ × E[i] / ‖E[i]‖₂`，零行分母取 1。词表参数仍共享，初始化标准差仍为 0.02；短名单折叠行系数，CTC 反馈仍取原始输入向量。两类温度都不做权重衰减。标准 10+1 层、8 头非共享 SSRU 新增 89 个标量，不改变 MiB 级体积估算。
-- **学习率**：编码器、解码器和共享词表各有倍率，按倍率和是否衰减分组。可选 WSD 在预热和末段余弦衰减间保持峰值，按成功更新次数推进；两阶段 4080 脚本默认保留最后 40% 用于衰减，解码器使用半速。
+- **学习率**：编码器、解码器和共享词表各有倍率，按倍率和是否衰减分组。可选 WSD 在预热和末段余弦衰减间保持峰值，按成功更新次数推进；两条主训练脚本默认保留最后 40% 用于衰减，解码器使用半速。
 - **分阶段 QAT、Z-loss 与健康闸门**：可选 `--qat_act_start_ratio` 支持单次训练内从 Weight-only QAT 平滑过渡到 Weight+Activation QAT（断点续训保留过渡步与激活量化状态）；可选 `--z_loss_weight`（默认 `0.0`）按有效 token 计算 FP32 logit Z-loss（验证集保持纯 NLL/CE/CTC，不影响评测口径）；可选 `--health_gate_*`（默认关闭）在连续异常或超过硬上限时将 `health_state` / 批次诊断写入 `failure_forensics.pt` 并中止。
 - **算子融合与快路径（`model.py` / `train.py` / `ada_ssru_smem.py`）**：PyTorch ≥2.4 下 `RMSNorm`、`normalize_qk` 与 `bound_ssru_update` 自动路由至融合 `F.rms_norm`（保留 FP32 归约与低版本回退）；FP32 路径跳过冗余 `.float()/.to()`，`t_q=1` 省去 Q/输出 transpose，`SSRU` 单步使用 `torch.lerp`；训练期多步 `SSRU` 在 CUDA+Triton 下使用单融合前后向 linear-scan 内核，在 CPU/无 Triton 下回退至向量化 Hillis-Steele 并行前缀扫描；`train.py` 提供可选 `--compile` / `--compile_mode`。
 - **分模块参数统计**：`count_component_parameters()` 与 `estimate_model_size()` 按对象引用去重拆分 `N_emb` / `N_enc` / `N_dec`，并在训练启动时打印各自占比，便于 `D/N` 与压缩比实验对账。
@@ -307,19 +307,18 @@ flowchart LR
    - 早期短程（`poc_qat_gap.py`）因权重与激活尚未放大，纯 FP32 + PTQ 仅掉 `-0.10 pp` `1-WER`（`S2 Top-1` 一致率 `99.19%`），但纯权重 QAT 未覆盖激活漂移。
    - **1,500 步高收敛量化对比（`poc_qat_gap_long.py`）**：随收敛推进，权重 `Max|W|` 翻倍（`2.00×`）、线性输入激活峰值增长 `1.48×–1.97×`（`encoder_layers` `Peak/RMS` 达 `99.43×`），全词表 PTQ Dynamic INT8 出现 **`-2.25 pp`** Exact Match 掉分（`53.25% → 51.00%`）；在最后 **15% 低 LR 尾巴（`--qat --qat_start_ratio 0.85`）** 开启 **权重 per-channel + 激活 per-tensor `quint8` STE QAT** 后，全词表 INT8 升至 `52.50%` EM（`+1.50 pp` vs PTQ）、Shortlist INT8 升至 **`59.00%` EM / `96.40%` `1-WER` / `99.73%` `S2 Top-1`**（比 PTQ 与纯 FP32 基线均高 `+1.50 pp`）。
    - **最终 Phase 2 量化建议**：默认启用 **`--qat --qat_start_ratio 0.85`**（末段 15% 低 LR 权重+激活 STE QAT）+ `unwrap_qat()` 导出 Dynamic INT8 + `k=512` Shortlist。
-   - **生产代码演进（当前 `main`）**：在历史 `poc_qat_gap_long.py` per-tensor 验证基础上，`model.py` / `train.py` 已将新模型默认激活伪量化升级为 **逐 token 动态 `quint8`（`--qat_per_token`）**，支持 `--qat_act_start_ratio` 实现单次训练内 Weight-only → Weight+Activation 分阶段切换；两个 4080 两阶段脚本将延迟 QAT 起点设为 `0.90`。
+   - **生产代码演进（当前 `main`）**：在历史 `poc_qat_gap_long.py` per-tensor 验证基础上，`model.py` / `train.py` 已将新模型默认激活伪量化升级为 **逐 token 动态 `quint8`（`--qat_per_token`）**，支持 `--qat_act_start_ratio` 实现单次训练内 Weight-only → Weight+Activation 分阶段切换；两条主训练脚本将延迟 QAT 起点设为 `0.90`。
 4. **3,000 步三路锦标赛与 Step-2 Loss 权重预热（`poc_tournament_3k_*.py` & `poc_refine_fix_*.py`）**：
    - 在 12,000 句训练 / 500 句验证、3,000 步、末段 15% W+A STE QAT 的严格对照下，单线程 CPU `batch=1` 动态 INT8 + Shortlist 实测：`1L-SSRU` 达 `100.00%` EM（`5.35 ms/句`、`2,244 tok/s`）；`1-Step CTC` 达 `99.20%` EM（`2.02 ms/句`、`5,934 tok/s`，**2.65×** 加速）；未加预热的 `2-Step CTC-Refine` 基线（`w_ref=1.0`）仅达 `95.20%` EM（Step 500 仅 `12.00%`），原因在于训练初期 Step-2 噪声梯度经 `h1` 全额反传拖慢了 Step-1 对齐。
    - **修复对照**：硬截断 `h1.detach()` 虽缓解初期拖拽（Step 500 `17.40%`），但切断了中后期 Step-2 对共享 Encoder 的协同监督，Full Vocab QAT-INT8 停在 `89.40%`（Shortlist `98.60%`）；而**保持 `h1` 不断梯度 + 前 30% 将 `refine_loss_weight` 从 `0 → 0.5` 线性预热**（`--refine_loss_weight 0.5 --refine_loss_warmup_ratio 0.30`）在 Step 500 即跳升至 `34.60%`（`+22.60 pp`），Step 3,000 达到 **Full Vocab QAT-INT8 `100.00%` EM / Shortlist QAT-INT8 `99.80%` EM**（FP32 与 PTQ+SL 均为 `100.00%`，`L1=0.0003`、`AdjRep=0.000%`），在保持 `2.65 ms/句`（`4,522 tok/s`，**2.02×** 快于 `1L-SSRU`）的同时全面反超 `1-Step CTC` 并追平自回归质量。
 
-### 5.5 目标部署端矩阵：端侧 CPU L2/L3 vs 云端 Intel Arc B580 vs NVIDIA Ada Lovelace
+### 5.5 目标部署端矩阵：端侧 CPU L2/L3 vs CUDA GPU（Triton SMEM）
 
-Pan 明确区分三类硬件缓存部署形态，共享同一训练权重但采用不同的推理图策略：
+Pan 区分端侧 CPU 与通用 CUDA GPU 两类推理形态，共享同一训练权重但采用不同的推理图策略：
 
 | 部署形态 | 目标硬件与缓存预算 | 量化与词表策略 | 推理图与批处理策略 |
 | :--- | :--- | :--- | :--- |
 | **端侧即时翻译（Edge）** | 通用 CPU（单核 L2 `1–2 MiB` / L3 `16–36 MiB`，含 13/14 代酷睿共享 LLC） | INT8 权重 + `k=512` 句级 Shortlist（Decoder `0.75 MB` + Shortlist `128 KB` 完整驻留单核 L2） | **`batch=1` 单核绑定**（避免 OpenMP 同步开销）；可选 CTC-Draft + `1L-SSRU` 投机并行验证（`t=4/8` 小 GEMM 提速 `1.92×–2.55×`） |
-| **云端高并发 API（Intel Arc B580）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，由 `export_b580.py`（commit `31adba9`）导出审计：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cos `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`）；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
-| **NVIDIA Ada 加速与导出（RTX 4070M / 4080）** | **Ada Lovelace**（`4070M` `32 MiB` L2 / `4080` `64 MiB` L2） | 静态 W8A8 / FP8（`export_ada_trt.py` 复用 `export_b580.py` 校准与导出），支持 `k=512` Shortlist 或全词表 `16k` | `ada_ssru_smem.py` 整行 Triton SMEM 融合 `1L-SSRU`（支持 `soft_bound`/`res_scale`）+ `B=1` 向量 GEMV 核 + 分桶 FP16 编码图 + 硬件 `cudaAccessPolicyWindow` L2 持久化钉扎 + CUDA Graph 回放（单句评测入口：`eval.py --fast_decode`） |
+| **CUDA GPU 加速解码** | 支持 Triton 的 CUDA GPU | 浮点 FP16 解码权重，支持 `k=512` Shortlist 或全词表 `16k` | `ada_ssru_smem.py` 整行 Triton SMEM 融合 `1L-SSRU`（支持 `soft_bound`/`res_scale`）+ `B=1` 向量 GEMV 核 + 分桶 FP16 编码图 + 硬件 `cudaAccessPolicyWindow` L2 持久化钉扎 + CUDA Graph 回放（单句评测入口：`eval.py --fast_decode`，基准：`bench_ada_smem.py`） |
 
 - **扩大版压力测试结论（`poc_scaleup_*.py`，`V=1,024`, 25k/1k, 45% 主从句倒装）**：在长句强重排语对（如 En↔Zh）上，`1L-SSRU` 以 **`95.38%` 1-WER / `34.3%` EM** 断层领先 `1-Step CTC`（`58.72%`）与 `2-Step CTC-Refine`（`Shared 6L` `58.61%`），确立 `1L-SSRU` 为 En↔Zh 绝对生产主力；同时 `--share_enc_layers` 不仅压缩 `33.2%` 参数，还在有限步数下带来 `+15.65 pp` 正则化收益。

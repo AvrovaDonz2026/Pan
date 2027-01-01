@@ -44,10 +44,8 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
 | `eval.py` | 统一质量与 `batch=1` CPU 延迟评测入口：加载 `train.py` Checkpoint（支持 `--use_ema`、`--spm_model`、`--shortlist`、`--int8`），支持本地 `--input_tsv` 或 `--flores200`（`--flores_split`/`--src_lang`/`--tgt_lang`），计算 BLEU/chrF++/可选 `--comet` 与端侧吞吐并导出 `--report_json`，内置 16 条 EN-ZH `--dry_run`。 | `sacrebleu` / `datasets` / `unbabel-comet` 必须惰性导入；必须直接复用 `model.py`。 |
 | `shortlist_and_quant.py` | 离线词法 Shortlist 构建器（`pmi_cond`/`cond_prob`/`dice`、压缩 JSON 导出、覆盖率评估）+ 动态 INT8 量化导出与 `batch=1` 多深度（`6/8/10/12L`）CPU 延迟扫描器。 | 动态加载顺序优先本地 `model.py`，次选 `deep_thin_nmt_poc.py`；不破坏 `BenchRow` Markdown 基准输出格式。 |
 | `run_ab_experiment.sh` | 三路解码器 A/B/C 淘汰赛一键编排脚本（`set -euo pipefail`）：支持 `--smoke`（本地 2 核 CPU 极速闭环冒烟）与默认正式模式（Colab T4/L4 固定 `10L Enc, d=256, d_ff=512`，默认 `MAX_TOKENS=4096`，依次跑完 `ssru`/`ctc`/`ctc_refine` 基础训练 + QAT 微调 + `eval.py` 统一评测与汇总表）。 | 保持可执行权限（`chmod +x`）；正式模式仅通过环境变量接收路径与超参，严禁硬编码凭证或私有路径。 |
-| `export_b580.py` | Intel Arc B580 静态 W8A8 校准导出、`18 MiB` L2 驻留审计与 OpenVINO 参考。 | `--dry_run` 须支持非共享与 `--share_enc_layers` 审计；保持与 `model.py` 输出缩放契约一致。 |
-| `export_ada_trt.py` / `ada_ssru_smem.py` / `bench_ada_smem.py` / `bench_gpu_l2.py` | NVIDIA Ada Lovelace (`4070M`/`4080`) 静态 W8A8/FP8 导出、Triton SMEM 融合 `1L-SSRU` 解码器、CUDA Graph + L2 Pinning 基准及 GPU L2 工作集参数校验。 | `bench_gpu_l2.py` 必须把 `model.encoder_norms` 计入 `enc_params`；`ada_ssru_smem.py` 须保持与 `model.py` 数值对齐。 |
+| `ada_ssru_smem.py` / `bench_ada_smem.py` / `bench_gpu_l2.py` | 通用 CUDA Triton SMEM 融合 `1L-SSRU` 解码器（供 `eval.py --fast_decode`）、CUDA Graph + L2 Pinning 基准及 GPU L2 工作集分析。 | `bench_gpu_l2.py` 必须把 `model.encoder_norms` 计入 `enc_params`；`ada_ssru_smem.py` 须保持与 `model.py` 数值对齐。 |
 | `scripts/` | 429k / v2.1 两阶段训练脚本（`train_balanced_429k_4080.sh` / `train_v2_two_stage_4080.sh`）、词表/Shortlist 构建与 Stage 2 配比生成器（`rebuild_v2_two_stage.py`、`build_stage2_mix.py`、`build_paired_stage2.py`）。 | 未经许可不要修改 `scripts/build_paired_stage2.py`（已发布固定 SHA-256）；编辑指令泄漏过滤统一放在 `scripts/rebuild_v2_two_stage.py`。 |
-| `autodl_4080/` | RTX 4080 环境、Triton 基准、97k 训练（`02_train_full_4080.sh`）、共享层消融（`03_train_shared_ablation_4080.sh`）、语料扩增与 LLM 精筛脚本（`00`–`05`）及操作指南。 | 保持 4080 训练脚本默认 `--max_tokens 4096`、WSD、`--decoder_lr_scale 0.5` 与 `--qat_start_ratio 0.90`。 |
 | `tests/` | CPU 回归测试集：`test_training_stability.py`（动态分批、FP32 递归/RoPE、归一化输出头、深度缩放初始化、共享层独立 norm、分阶段 QAT 与续训一致性、Z-loss 累积一致性、早停健康闸门、编辑指令泄漏过滤）与 `test_paired_stage2.py`（Stage 2 配比与溯源）。 | 无需外网与大型训练语料即可在 CPU 上完整运行（26 项测试）。 |
 | `README_BALANCED_429K.md` / `docs/STAGE2_MIXES.md` | 429k / v2.1 训练套件指南与 Stage 2 固定配比/SHA-256 复现规范。 | 改动训练配方或数据构建时同步更新。 |
 | `deep_thin_nmt_poc.py` | 单文件零依赖 PoC 原型（仅依赖 `torch`），用于独立复现合成重排收敛与 `ssru` vs `ctc` 动态 INT8 基准对比。 | 保持单文件自包含、不依赖同目录其他 `.py` 文件，作为轻量化对照基准保留。 |
@@ -105,9 +103,8 @@ python3 -m py_compile \
   distill_pipeline.py \
   eval.py \
   shortlist_and_quant.py \
-  export_b580.py \
-  export_ada_trt.py \
   ada_ssru_smem.py \
+  bench_ada_smem.py \
   bench_gpu_l2.py \
   deep_thin_nmt_poc.py \
   scripts/rebuild_v2_two_stage.py \
@@ -118,8 +115,6 @@ python3 -m py_compile \
 
 bash -n \
   run_ab_experiment.sh \
-  autodl_4080/02_train_full_4080.sh \
-  autodl_4080/03_train_shared_ablation_4080.sh \
   scripts/train_balanced_429k_4080.sh \
   scripts/train_v2_two_stage_4080.sh && test -x run_ab_experiment.sh
 ```
