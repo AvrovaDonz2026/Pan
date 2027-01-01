@@ -28,9 +28,9 @@ Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深瘦编码器�
 | 生产配方 | 词表 / `d_ff` | 唯一参数量 | INT8 体积 | Embed 占比 | 11× FFN 占比 | `1L-Dec` INT8 | 验证集 ZH BF% |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`v2.1`（基线）** | `16,384` / `512` | `11.54M` | `11.01 MiB` | `36.3%` | `37.5%` | `0.75 MiB` | `0.764%` |
-| **`v3`（推荐新训）** | **`12,288` / `768`** | **`12.66M`** | **`12.07 MiB`** | **`24.9%`** | **`51.3%` (+50%)** | **`0.94 MiB`** | **`0.756%`** |
+| **`v3`（推荐新训）** | **`12,288` / `768`** | **`12.66M`** | **`12.07 MiB`** | **`24.9%`** | **`51.3%` (+50%)** | **`0.94 MiB`** | **`0.839%`** |
 
-> `v3` 使用 [build_spm_and_shortlist_12k.sh](scripts/build_spm_and_shortlist_12k.sh) 在纯自然句上训练（`character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`），`ascii_len>12` 清零、`cjk_4plus` `-53.7%`、`cjk_dummy_prefix` `-44.2%`、`multi_punct` `-21.4%`，单字汉字仍保留 `3,093`（仅比 `16k` 少 17 字）。详表见 [docs/ARCHITECTURE.md §5.6](docs/ARCHITECTURE.md)。`NMTConfig` 默认值仍保持 `vocab_size=16384, d_ff=512` 以兼容旧检查点。
+> `v3` 使用 [build_spm_and_shortlist_12k.sh](scripts/build_spm_and_shortlist_12k.sh) 在 `clean-v6.1` 纯自然句（`data/train_v2_stage2_natural.tsv`）上训练（`character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`），`ascii_len>12` 清零、`cjk_4plus` `-65.9%`、`cjk_dummy_prefix` `-51.2%`、`multi_punct` `-39.3%`，单字汉字仍保留 `3,076`（比 `16k` 少 34 字）。详表见 [docs/ARCHITECTURE.md §5.6](docs/ARCHITECTURE.md)。`NMTConfig` 默认值仍保持 `vocab_size=16384, d_ff=512` 以兼容旧检查点。
 
 本次数据检查期间另跑了独立推理基准。Intel Core i5-10310U（8 个逻辑核，4 线程）、PyTorch 2.6.0 CPU、动态 INT8、10 层编码器和 1 层 SSRU、`batch=1`、输入和输出各 24 个 token、`shortlist_k=128` 下，两次测得 407.0 和 499.4 tok/s。与语料重建并行运行时另测得 141.3 tok/s，均低于目标。此项基准使用独立测试输入，无法据此比较三组训练语料。
 
@@ -167,6 +167,8 @@ bash scripts/train_v2_two_stage_4080.sh
 
 保留第一阶段检查点和 v2.1 词表。下面的命令生成 38 万行 `work/mix/stage2.tsv` 和 `mix.json`，不覆盖原训练集。口语占 24%，arXiv 占 20%；W3 只替换 W2 重复抽样的部分。去掉 `--w3` 可构建对照组。`--held_out` 仅用于排除与额外评测集重合的源句。
 
+加 `--colloquial` 可用 `data/parallel/colloquial_en_zh.tsv` 中的中英文俚语、谚语和日常聊天替换社交语料的重复行，总行数不变。该选项可单独使用，也可与 `--w3` 组合。增补包包含 Pan-Pretrain 已审校的合成语料和 Pan 原创口语句对（来源前缀 `original/`）。同名 JSON 逐行记录类别、来源、原行号和重点表达；不要将增补包与完整合成池直接拼接。
+
 ```bash
 python3 scripts/build_stage2_mix.py --output_dir work/mix \
   --w3 data/sources/pan_pd_long_news_w3_17k.tsv --held_out "$EVAL_TSV"
@@ -209,7 +211,7 @@ python3 eval.py --checkpoint "$CHECKPOINT" --use_ema --device cuda --fast_decode
 ```text
 pan/
 ├── README.md                    # 项目总览、架构对比、实测基准与当前快速上手
-├── README_BALANCED_429K.md      # 429k / v2.1 / v3 训练套件说明
+├── README_BALANCED_429K.md      # 429k / v2.1 / v3 训练套件与 clean-v6.1 源池说明
 ├── AGENT.md                     # AI 协作契约、工程不变量与验证协议（Definition of Done）
 ├── requirements.txt             # 核心最小依赖（torch + numpy）与可选依赖分组
 ├── model.py                     # DeepThinNMT 核心实现（QATLinear / RMSNorm / RoPE / SSRU / CTC / 2-Step）

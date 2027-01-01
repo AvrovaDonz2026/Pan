@@ -2,9 +2,9 @@
 
 严格零署名（CC0-1.0 / 美国联邦公有领域 / 过保公有领域）均衡版 Pan Edge NMT（`10L+1L Unshared SSRU, d=256, n_heads=4, d_ff=512, V=16,384, k=512 shortlist`）完整训练与评测套件。
 
-> **clean-v5**：v2.1 两阶段使用 `data/sources/` 中的 494,118 行（不含可选 W3）。`data/train_v2_stage1_lex_warmup.tsv` 为 395,000 行词汇预热，`data/train_v2_stage2_natural.tsv` 为 380,000 行自然语料。另有 380,000 行独立 Mix 配方 `data/mix/stage2.tsv`，配比见 `data/mix/mix.json`。词表 `data/pan_16k_v2.model` 与短名单 `data/shortlist_k512_v2.json` 保持不变。用 `bash scripts/train_v2_two_stage_4080.sh` 运行两阶段训练和 5+3 切片评测。`scripts/rebuild_v2_two_stage.py` 重建时会过滤泄漏的编辑指令。
+> **clean-v6.1 源池与已重建训练资产**：`data/sources/` 与 `data/parallel/colloquial_en_zh.{tsv,json}` 已完成 `clean-v6` 及 `clean-v6.1` 清洗（长句页眉/旁注/图源/听证会残段、`pd_balanced_100k` 同源噪声、`train_97k_cleaned` 机械模板与异常行、零宽字符、跨源/n-gram 去重去污及口语子集句末标点补齐）。`data/clean-v6.json` 与 `data/clean-v6.1.json` 分别按文件记录输入校验值、修改和隔离的原行号。`data/train_v2_stage1_lex_warmup.tsv`（395,000 行）、`data/train_v2_stage2_natural.tsv`（380,000 行）、`data/mix/stage2.tsv`（380,000 行）、`data/pan_12k_v3.*` 与 `data/shortlist_k512_12k_v3.json` 均已基于 `clean-v6.1` 重建。`MANIFEST.json` 的主池总数不含可选 W3。`data/429k/sources/`、旧 `16k` 词表/短名单和评测集不变。
 
-复现冻结版请直接使用 `MANIFEST.json` 所列文件。主线在冻结后增加了编辑指令过滤，当前规则会额外排除 3 对候选句（含 2 对学术译文）。`scripts/rebuild_v2_two_stage.py` 会覆盖两阶段训练文件，生成 `pan-clean-v5-v2-mix-filtered`；`scripts/build_stage2_mix.py` 同样启用过滤。行数保持不变，但采样结果和校验值会变化。
+**默认训练与自定义重建**：`bash scripts/train_v3_12k_dff768.sh` 与 `bash scripts/train_v2_two_stage_4080.sh` 直接使用已基于 `clean-v6.1` 重建的 `data/train_v2_stage1_lex_warmup.tsv`（395,000 行）、`data/train_v2_stage2_natural.tsv`（380,000 行）及 `data/mix/stage2.tsv`（380,000 行）。如需重采样，运行 `python3 scripts/rebuild_v2_two_stage.py` 会按 `clean-v6.1` 配额覆盖两阶段文件与 `data/sampling_config_v2.json`；若只需独立 Mix，可用 `python3 scripts/build_stage2_mix.py --output_dir work/mix-v6.1 --colloquial`，可选加 `--w3 data/sources/pan_pd_long_news_w3_17k.tsv` 替换重复的 W2 行。
 
 ## 1. 均衡包数据集构成（427,261 行）
 
@@ -39,7 +39,7 @@
 
 - `data/pan_16k_balanced.model` / `.vocab`：`V=16,384` Unigram SentencePiece（在 320k 均衡集上训练，`pad=0, bos=1, eos=2, unk=3`，4 项烟雾校验全过）
 - `data/shortlist_k512_balanced.json`：7,918 source entries，平均候选词表 `240.3 / 16384`（**68.2× LM-head 压缩**），held-out token 覆盖率 `79.28%`
-- **`v3` 干净 12k 词表与 Shortlist**：`data/pan_12k_v3.model` / `.vocab`（`V=12,288, character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`，基于纯自然句训练）+ `data/shortlist_k512_12k_v3.json`（`1,608.3 KB`, 5,626 source entries）；重建命令：`bash scripts/build_spm_and_shortlist_12k.sh`
+- **`v3` 干净 12k 词表与 Shortlist**：`data/pan_12k_v3.model` / `.vocab`（`V=12,288, character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`，基于 `clean-v6.1` 纯自然句训练）+ `data/shortlist_k512_12k_v3.json`（`1,604.2 KB`, 5,630 source entries）；重建命令：`bash scripts/build_spm_and_shortlist_12k.sh`
 - 如需自定义重训旧版 16k：`bash scripts/build_spm_and_shortlist.sh`
 
 ## 5. GPU 一键开训

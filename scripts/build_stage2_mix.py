@@ -24,6 +24,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output_dir', type=Path, required=True)
     parser.add_argument('--w3', type=Path, help='Additional English-Chinese TSV')
+    parser.add_argument('--colloquial', action='store_true',
+                        help='Replace repeated social pairs with the reviewed slang, sayings and chat supplement')
     parser.add_argument('--held_out', type=Path, help='Additional TSV to exclude by normalized source')
     args = parser.parse_args()
     blocked = load_eval_blacklist()
@@ -36,6 +38,9 @@ def main():
         pool = filter_leak(load_2col(Path(SRC) / f'{name}.tsv'), blocked)
         if not pool:
             raise ValueError(f'Empty training pool: {name}')
+        if name == 'cc0_chat_social_50k':
+            social_start = len(rows) + len(pool)
+            social_repeats = max(0, count - len(pool))
         if name == 'pan_pd_long_news_w2_17k':
             start = len(rows) + len(pool)
             repeats = max(0, count - len(pool))
@@ -43,25 +48,38 @@ def main():
 
     if args.w3:
         # Preserve the other domains, their order and the final shuffle seed.
-        blocked.update(norm_key(en) for en, _ in rows)
+        w3_blocked = set(blocked)
+        w3_blocked.update(norm_key(en) for en, _ in rows)
         with (Path(SRC).parent / 'train_v2_stage1_lex_warmup.tsv').open(encoding='utf-8') as f:
-            blocked.update(norm_key(line.partition('\t')[0]) for line in f)
+            w3_blocked.update(norm_key(line.partition('\t')[0]) for line in f)
         candidates = []
         for en, zh in load_2col(args.w3):
             en = re.sub(r'^\d+\s+min read\s*', '', en)
             zh = re.sub(r'^阅读约\s*\d+\s*分钟\s*', '', zh)
             key = norm_key(en)
-            if key in blocked or '占位文本' in zh or not re.search('[a-zA-Z]', en) or not re.search('[一-鿿]', zh):
+            if key in w3_blocked or '占位文本' in zh or not re.search('[a-zA-Z]', en) or not re.search('[一-鿿]', zh):
                 continue
-            blocked.add(key)
+            w3_blocked.add(key)
             candidates.append((en, zh))
         n = min(repeats, len(candidates))
         if not n:
             raise ValueError('No W3 replacements available')
-        rows[start:start + n] = random.Random(43).sample(candidates, n)
+        selected_w3 = random.Random(43).sample(candidates, n)
+        rows[start:start + n] = selected_w3
+        blocked.update(norm_key(en) for en, _ in selected_w3)
         mix['pan_pd_long_news_w2_17k'] -= n
         mix['w3'] = n
         print(f'W3: {n} replacements from {len(candidates)} eligible rows')
+
+    if args.colloquial:
+        path = Path(SRC).parent / 'parallel' / 'colloquial_en_zh.tsv'
+        blocked.update(norm_key(en) for en, _ in rows)
+        supplement = filter_leak(load_2col(path), blocked)
+        if not supplement or len(supplement) > social_repeats:
+            raise ValueError(f'Cannot replace {social_repeats} social repeats with {len(supplement)} eligible pairs')
+        rows[social_start:social_start + len(supplement)] = supplement
+        mix['cc0_chat_social_50k'] -= len(supplement)
+        mix['colloquial_en_zh'] = len(supplement)
 
     rng.shuffle(rows)
     args.output_dir.mkdir(parents=True, exist_ok=True)

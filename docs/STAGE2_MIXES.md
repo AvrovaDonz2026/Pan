@@ -14,6 +14,8 @@
 
 ## 1. 下载输入
 
+以下计数和校验值只适用于指定快照。仓库默认的 `data/sources/` 已更新为 clean-v6.1，原行号与抽样结果已变化；复现实验时请显式传入快照的 `--data_dir`，不要混用旧的 `lineage.tsv`。
+
 在代码仓库根目录运行。构建脚本依赖 Python 3.10+ 和 SentencePiece。以下命令使用本次验证过的 [Pan-Pretrain 快照](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain/tree/fc55f9389aa278c5586d63ff03ad38bddeb234d1)。已有该版本时，可将 `PAN_DATA` 设为快照根目录，跳过下载。
 
 ```bash
