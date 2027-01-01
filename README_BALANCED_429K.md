@@ -2,11 +2,11 @@
 
 严格零署名（CC0-1.0 / 美国联邦公有领域 / 过保公有领域）均衡版 Pan Edge NMT（`10L+1L Unshared SSRU, d=256, n_heads=4, d_ff=512, V=16,384, k=512 shortlist`）完整训练与评测套件。
 
-> **`pan-v7-nextgen` 均衡扩容包（当前默认预构建）**：在 `clean-v6.1` 全量源池基础上，进一步纳入 `W3`（15,379 可用）、`colloquial_en_zh`（6,947）、八类已清洗合成语料 `data/parallel/synthetic_en_zh/`（172,208 入池，繁简保护校正 39 处）及 `bible_en_zh_clean.tsv`（2,508），合计 **`646,644`** 对唯一干净自然句（`<=192` token）与 **`18,358`** 对多义词典锚点。已重建 `data/train_v2_stage1_lex_warmup.tsv`（**560,000** 行，520,300 去重）、`data/train_v2_stage2_natural.tsv` 与 `data/mix/stage2.tsv`（**540,000** 行，512,017 去重，最高过采样 **`1.439×`**；五大域目标 token 占比均衡：`spoken_chat` `21.43%`、`news_long_complex_lit` `21.07%`、`general_pd` `19.37%`、`biz_ui_format_legal` `23.16%`、`academic_stem` `14.97%`），以及配套 `data/pan_12k_v3.*` 与 `data/shortlist_k512_12k_v3.json`。`data/429k/sources/`、旧 `16k` 词表/短名单和评测集不变。
+> **`pan-v7-nextgen` 均衡扩容包（当前默认预构建）**：在 `clean-v6.1` 全量源池基础上，纳入 `W3`（15,379 可用）、`colloquial_en_zh`（20,000）、八类已清洗合成语料 `data/parallel/synthetic_en_zh/`（172,208 入池，繁简保护校正 39 处）及 `bible_en_zh_clean.tsv`（2,508）。采样时共筛得 **659,650** 对唯一自然句与 **18,358** 对多义词典锚点。`data/train_v2_stage1_lex_warmup.tsv` 有 **560,000** 行（520,298 对不同句对），`data/train_v2_stage2_natural.tsv` 与 `data/mix/stage2.tsv` 各有 **540,000** 行（515,068 对不同句对，最高过采样 **1.402×**）。采样时估算的目标 token 占比：`spoken_chat` 20.83%、`news_long_complex_lit` 21.05%、`general_pd` 19.77%、`biz_ui_format_legal` 23.13%、`academic_stem` 15.23%。`data/429k/sources/`、旧 `16k` 词表和短名单、评测集不变。
 
 **默认训练与自定义重建**：`bash scripts/train_v3_12k_dff768.sh` 与 `bash scripts/train_v2_two_stage_4080.sh` 直接使用已基于 `pan-v7-nextgen` 重建的两阶段训练集。如需重采样，运行 `python3 scripts/rebuild_v2_two_stage.py` 会按 `pan-v7-nextgen` 配额覆盖 `data/train_v2_stage1_lex_warmup.tsv`、`data/train_v2_stage2_natural.tsv`、`data/mix/stage2.tsv`、`data/mix/mix.json` 与 `data/sampling_config_v2.json`；若只需独立 380k Mix，仍可用 `python3 scripts/build_stage2_mix.py --output_dir work/mix-custom --colloquial`。
 
-**口语源池更新**：预构建版仍基于 6,947 对口语增补。当前源池含 20,000 对；重新构建时两个阶段均各使用一遍过滤后的口语包，相应减少 `cc0_chat_social` 抽样，保留 560,000 / 540,000 行总量及口语领域配额。
+**口语源池更新**：两个预构建阶段都包含全部 20,000 对口语增补，每对各出现一次。新版 12k 词表的词元编号已变化，旧检查点须使用训练时的词表和短名单。重新采样会按当前词表过滤长度，结果不保证与预构建版逐行相同。
 
 ## 1. 均衡包数据集构成（427,261 行）
 
@@ -41,7 +41,7 @@
 
 - `data/pan_16k_balanced.model` / `.vocab`：`V=16,384` Unigram SentencePiece（在 320k 均衡集上训练，`pad=0, bos=1, eos=2, unk=3`，4 项烟雾校验全过）
 - `data/shortlist_k512_balanced.json`：7,918 source entries，平均候选词表 `240.3 / 16384`（**68.2× LM-head 压缩**），held-out token 覆盖率 `79.28%`
-- **`v3` 干净 12k 词表与 Shortlist**：`data/pan_12k_v3.model` / `.vocab`（`V=12,288, character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`，基于 `pan-v7-nextgen` 540k 纯自然句训练）+ `data/shortlist_k512_12k_v3.json`（`1,589.0 KB`, 5,601 source entries，基于 586,784 条唯一句对构建）；重建命令：`bash scripts/build_spm_and_shortlist_12k.sh`
+- **`v3` 干净 12k 词表与 Shortlist**：`data/pan_12k_v3.model` / `.vocab`（`V=12,288, character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`，基于 `pan-v7-nextgen` 540k 纯自然句训练）+ `data/shortlist_k512_12k_v3.json`（1,585.8 KiB，5,592 个源词元条目；两阶段合并去重后 594,772 对，前 90% 拟合，后 10% 的 token 覆盖率 90.89%）；重建命令：`bash scripts/build_spm_and_shortlist_12k.sh`
 - 如需自定义重训旧版 16k：`bash scripts/build_spm_and_shortlist.sh`
 
 ## 5. GPU 一键开训

@@ -25,7 +25,7 @@ def main():
     parser.add_argument('--output_dir', type=Path, required=True)
     parser.add_argument('--w3', type=Path, help='Additional English-Chinese TSV')
     parser.add_argument('--colloquial', action='store_true',
-                        help='Replace repeated social pairs with the reviewed slang, sayings and chat supplement')
+                        help='Replace repeated spoken and social pairs with the reviewed colloquial supplement')
     parser.add_argument('--held_out', type=Path, help='Additional TSV to exclude by normalized source')
     args = parser.parse_args()
     blocked = load_eval_blacklist()
@@ -34,13 +34,14 @@ def main():
     rng = random.Random(42)
     rows = []
     mix = MIX.copy()
+    chat_repeats = []
     for name, count in MIX.items():
         pool = filter_leak(load_2col(Path(SRC) / f'{name}.tsv'), blocked)
         if not pool:
             raise ValueError(f'Empty training pool: {name}')
-        if name == 'cc0_chat_social_50k':
-            social_start = len(rows) + len(pool)
-            social_repeats = max(0, count - len(pool))
+        if args.colloquial and name.startswith(('chat_v2_', 'cc0_chat_')) and count > len(pool):
+            # sample_n emits the entire pool before any repeats.
+            chat_repeats.append((name, len(rows) + len(pool), count - len(pool)))
         if name == 'pan_pd_long_news_w2_17k':
             start = len(rows) + len(pool)
             repeats = max(0, count - len(pool))
@@ -75,10 +76,17 @@ def main():
         path = Path(SRC).parent / 'parallel' / 'colloquial_en_zh.tsv'
         blocked.update(norm_key(en) for en, _ in rows)
         supplement = filter_leak(load_2col(path), blocked)
-        if not supplement or len(supplement) > social_repeats:
-            raise ValueError(f'Cannot replace {social_repeats} social repeats with {len(supplement)} eligible pairs')
-        rows[social_start:social_start + len(supplement)] = supplement
-        mix['cc0_chat_social_50k'] -= len(supplement)
+        capacity = sum(size for _, _, size in chat_repeats)
+        if not supplement or len(supplement) > capacity:
+            raise ValueError(f'Cannot replace {capacity} chat repeats with {len(supplement)} eligible pairs')
+        offset = 0
+        for name, first, size in reversed(chat_repeats):
+            take = min(size, len(supplement) - offset)
+            rows[first:first + take] = supplement[offset:offset + take]
+            mix[name] -= take
+            offset += take
+            if offset == len(supplement):
+                break
         mix['colloquial_en_zh'] = len(supplement)
 
     rng.shuffle(rows)

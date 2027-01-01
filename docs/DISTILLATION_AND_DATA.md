@@ -6,6 +6,8 @@
 
 ## 1. 数据合规与评测隔离策略（Zero-Attribution PD / CC0）
 
+`data/parallel/colloquial_en_zh.tsv` 是 20,000 对英中口语增补，前 6,947 对沿用原版，新增 13,053 对由 6.1-sol 分场景合成并交叉审校。同名 JSON 中 `original/v3/` 标记本轮来源。新增句对按双语去重并排除评测集重合；旧版与 `synthetic_en_zh` 共享部分语料，合并时须去重。
+
 Pan 商用训练语料严格采用 **Public Domain / CC0 / 自合成零署名** 路线，不依赖 `OPUS-100` 作为默认商用主语料：
 
 - **允许的商用零署名源语料**：

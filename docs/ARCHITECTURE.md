@@ -337,6 +337,16 @@ Pan 区分端侧 CPU 与通用 CUDA GPU 两类推理形态，共享同一训练�
 
 为释放嵌入层占比给 `SwiGLU FFN`，`v3` 配方（[scripts/build_spm_and_shortlist_12k.sh](../scripts/build_spm_and_shortlist_12k.sh) + [scripts/train_v3_12k_dff768.sh](../scripts/train_v3_12k_dff768.sh)）将词表从 `16,384` 收敛至 **`12,288`** 并将 `d_ff` 提升至 **`768`**（`NMTConfig` 默认值仍保持 `16384/512` 向后兼容）：
 
+**当前预构建版（20,000 对口语增补）**：重训后的 12k 词表含 2,982 个单字汉字、3,509 个多字词元；`ascii_len_gt_12` 为 0，`ascii_extra_variants` 为 894，`cjk_3plus` / `cjk_4plus` 为 416 / 89，`cjk_dummy_prefix` / `multi_punct_combos` 为 66 / 38。短名单覆盖率按候选并集计算，不截断到 512。
+
+| 留出评测集 | EN 平均 token | ZH 平均 token | ZH BF% | Shortlist TokCov | 平均候选数 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `valid_balanced_clean.tsv` | 33.86 | 28.81 | 0.986% | 89.90% | 603.7 |
+| `eval_slice_a_ui.tsv` | 9.05 | 9.59 | 0.000% | 98.05% | 433.2 |
+| `eval_slice_b_hard_long.tsv` | 121.57 | 96.45 | 0.823% | 92.25% | 993.3 |
+| `eval_slice_c_entities.tsv` | 57.10 | 58.02 | 2.078% | 94.87% | 610.1 |
+
+**历史对照（6,947 对口语增补）**：以下超参取舍及两张对比表使用上一版 12k 词表和短名单。
 - **关键超参取舍**：
   - 不选 `V=8,192`：扣除 `256` byte-fallback 与 `~3,090` 常用单字汉字后，仅余 `~4.8k` 槽位，会过度切碎中文多字词并显著推高自回归步数。
   - `--character_coverage 0.9995`（而非 `0.999`）：实测 `0.999` 会丢失 `Σ / Δ / 【 / 】 / ≤ / θ / 纺 / 浦 / 遂` 等常见字/符号，使 `valid_balanced_clean.tsv` 中文 byte-fallback 从 `0.764%` 飙升至 `1.422%`；保持 `0.9995` 可在 `pan-v7-nextgen` 自然句上保留 `2,988` 个单字汉字并把 ZH BF% 控制在 **`0.992%`**（`<1.0%`）。

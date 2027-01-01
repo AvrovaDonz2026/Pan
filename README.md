@@ -28,9 +28,9 @@ Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深瘦编码器�
 | 生产配方 | 词表 / `d_ff` | 唯一参数量 | INT8 体积 | Embed 占比 | 11× FFN 占比 | `1L-Dec` INT8 | 验证集 ZH BF% |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`v2.1`（基线）** | `16,384` / `512` | `11.54M` | `11.01 MiB` | `36.3%` | `37.5%` | `0.75 MiB` | `0.764%` |
-| **`v3`（推荐新训）** | **`12,288` / `768`** | **`12.66M`** | **`12.07 MiB`** | **`24.9%`** | **`51.3%` (+50%)** | **`0.94 MiB`** | **`0.992%`** |
+| **`v3`（推荐新训）** | **`12,288` / `768`** | **`12.66M`** | **`12.07 MiB`** | **`24.9%`** | **`51.3%` (+50%)** | **`0.94 MiB`** | **`0.986%`** |
 
-> `v3` 使用 [build_spm_and_shortlist_12k.sh](scripts/build_spm_and_shortlist_12k.sh) 在 `pan-v7-nextgen` 纯自然句（`data/train_v2_stage2_natural.tsv`，540k 行）上训练（`character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`），`ascii_len>12` 清零、`cjk_4plus` `-74.4%`、`cjk_dummy_prefix` `-49.6%`、`multi_punct` `-33.9%`，单字汉字保留 `2,988`。详表见 [docs/ARCHITECTURE.md §5.6](docs/ARCHITECTURE.md)。`NMTConfig` 默认值仍保持 `vocab_size=16384, d_ff=512` 以兼容旧检查点。
+> `v3` 使用 [build_spm_and_shortlist_12k.sh](scripts/build_spm_and_shortlist_12k.sh) 在包含 20,000 对口语增补的 `data/train_v2_stage2_natural.tsv`（540k 行）上训练词表（`character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`），保留 2,982 个单字汉字。详表见 [docs/ARCHITECTURE.md §5.6](docs/ARCHITECTURE.md)。`NMTConfig` 默认值仍为 `vocab_size=16384, d_ff=512`。**旧检查点须搭配原词表和短名单**，即使词表大小相同也不能直接换用新词元编号。
 
 本次数据检查期间另跑了独立推理基准。Intel Core i5-10310U（8 个逻辑核，4 线程）、PyTorch 2.6.0 CPU、动态 INT8、10 层编码器和 1 层 SSRU、`batch=1`、输入和输出各 24 个 token、`shortlist_k=128` 下，两次测得 407.0 和 499.4 tok/s。与语料重建并行运行时另测得 141.3 tok/s，均低于目标。此项基准使用独立测试输入，无法据此比较三组训练语料。
 
