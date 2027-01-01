@@ -1,11 +1,11 @@
 {
-  "package": "pan-clean-v6.1-sources",
-  "created_utc": "2027-01-01T09:01:13Z",
-  "total_source_pairs": 473057,
-  "natural_sentence_pairs": 454698,
+  "package": "pan-v7-nextgen-balanced",
+  "created_utc": "2027-01-01T09:37:25Z",
+  "total_source_pairs": 475565,
+  "natural_sentence_pairs": 457206,
   "stage1_lex_anchor_pairs": 18359,
-  "stage1_rows": 395000,
-  "stage2_rows": 380000,
+  "stage1_rows": 560000,
+  "stage2_rows": 540000,
   "files": [
     {
       "path": "data/429k/sources/cc0_chat_social_50k.tsv",
@@ -79,8 +79,8 @@
     },
     {
       "path": "data/sampling_config_v2.json",
-      "bytes": 1639,
-      "sha256": "da2de994671728368ef9362a8b7060c0e785ca780228f5f8065fa607f6f678fb"
+      "bytes": 3891,
+      "sha256": "20dcbec70da129f416f0df897066e0ba965cc194043aca99d3f1feb93a3463e7"
     },
     {
       "path": "data/shortlist_k512_balanced.json",
@@ -159,13 +159,13 @@
     },
     {
       "path": "data/train_v2_stage1_lex_warmup.tsv",
-      "bytes": 85507872,
-      "sha256": "15cf32c93557e9bfd4543cdd313c74effdaa54fa03addd538f5a68e1eadee58d"
+      "bytes": 114795819,
+      "sha256": "079c1ea2768bb7c8ef6bb958bb74ff8472199637934b0e911c59527be76c6835"
     },
     {
       "path": "data/train_v2_stage2_natural.tsv",
-      "bytes": 90669672,
-      "sha256": "8254bd350f74b408e357f8b00576aec904da04d1fae1ca227779c6d64bd14406"
+      "bytes": 121616758,
+      "sha256": "9e3ce3cdec916003f96c514aab2aabd40b0dc85825819cf0c6c0d57e006d883f"
     },
     {
       "path": "data/valid_balanced_clean.tsv",
@@ -199,13 +199,13 @@
     },
     {
       "path": "data/mix/mix.json",
-      "bytes": 284,
-      "sha256": "2d7557b978254a09e8f6f538fb8879c2a19376f3451b0ae447133f8a66126b2e"
+      "bytes": 1337,
+      "sha256": "5bebc5e461a0cfe4058e9da675b232f20a1c5249cda5f4466986b8a1765fc15a"
     },
     {
       "path": "data/mix/stage2.tsv",
-      "bytes": 98170153,
-      "sha256": "b319082adc65238a03ae863bb1bc595fa208f325ec4020bc1405d9081fb8853d"
+      "bytes": 121616758,
+      "sha256": "9e3ce3cdec916003f96c514aab2aabd40b0dc85825819cf0c6c0d57e006d883f"
     },
     {
       "path": "eval.py",
@@ -229,8 +229,8 @@
     },
     {
       "path": "scripts/rebuild_v2_two_stage.py",
-      "bytes": 10903,
-      "sha256": "6eb9339ad4a4b5fcb0d61182d633480c767a3f1ec355c72ecc5b8da8abeb07fe"
+      "bytes": 16631,
+      "sha256": "63f848b265d518fc1a7db7199d51c4d895c8e0a470aa75f8cb9552955d05c58a"
     },
     {
       "path": "scripts/train_v2_two_stage_4080.sh",
@@ -264,18 +264,18 @@
     },
     {
       "path": "data/parallel/colloquial_en_zh.tsv",
-      "bytes": 883625,
-      "sha256": "8ac81ffe22d23813a0170cf7166561fc4e5914a6ec89e14c3cfd3323abd4fa9d"
+      "bytes": 2124207,
+      "sha256": "831ec3c76facf9fbc8255d5f0bac2bcb831d52ea7824c57832e9e5e39c1e84d5"
     },
     {
       "path": "data/parallel/colloquial_en_zh.json",
-      "bytes": 266853,
-      "sha256": "c24da4725b1f0696f534930db63adf8fd88e3809e1a69e2fb715bf6762f61223"
+      "bytes": 859742,
+      "sha256": "648936527325f835fe9e6a4d05b6f4308d69de08d0717f0e231446f703a4daa3"
     },
     {
       "path": "scripts/build_stage2_mix.py",
-      "bytes": 4034,
-      "sha256": "e7699f55c90140e76e53a37fc47c80a74e8f819407b4f36403262f88c6aa1ae4"
+      "bytes": 4397,
+      "sha256": "ce69d56b818e7dfc7ceaa78db7d46dc36564ba75d0f596afeed17adab568e09b"
     },
     {
       "path": "data/clean-v6.1.json",
@@ -284,31 +284,78 @@
     },
     {
       "path": "data/pan_12k_v3.model",
-      "bytes": 427837,
-      "sha256": "45f68023f73a061161b6dbace91702424f3ff70e1f17c906d00d934b6eba4f2f"
+      "bytes": 427804,
+      "sha256": "8884e965b407e5bad2cd70847d7b8380d8109388f93fa1e5b4feb1b53a309346"
     },
     {
       "path": "data/pan_12k_v3.vocab",
-      "bytes": 196220,
-      "sha256": "2585bff120e8376d6d7e1de2bf6a7e20e1a512c261c17e9edf0f293158b46708"
+      "bytes": 196258,
+      "sha256": "3b8845963dbdfb4ae5fb1d0cbea76a9d1332ec7603cd99d264cd1c0bbb6ea834"
     },
     {
       "path": "data/pan_12k_v3.train_config.json",
-      "bytes": 3708,
-      "sha256": "6634b99fde76063b027510ceae3cacaa83f2fac92f1881f151860d9d0afee6a3"
+      "bytes": 3716,
+      "sha256": "3dbf8522347d9322eaa6ea38bb62d20d7320aa32cac3927f275d50494df785f1"
     },
     {
       "path": "data/shortlist_k512_12k_v3.json",
-      "bytes": 1642743,
-      "sha256": "34d243f3195247d88ea38863a8ad64144107391c2ba3664553427ca113528936"
+      "bytes": 1627137,
+      "sha256": "ed5503de9d45290c0ad19ced39ac3a2ecbfbbb3a19142594acf1d12c128aca43"
     },
     {
       "path": "scripts/build_spm_and_shortlist_12k.sh",
       "bytes": 3215,
       "sha256": "703a8546563af5c5378e4fc143064d2eb69172a9175858d0f98df7b19795e05c"
+    },
+    {
+      "path": "data/sources/bible_en_zh_clean.tsv",
+      "bytes": 462667,
+      "sha256": "2fb7722021f1966372846b3102bf5e88db997783386bafd323e4e99cf06f6c32"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/business.tsv",
+      "bytes": 2106866,
+      "sha256": "cd667e9a4542e5b5eb01d94e22272214fc8966eda23b62e5da54a8b39cd8e91f"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/complex.tsv",
+      "bytes": 3659481,
+      "sha256": "2c0d9e953d7754c78eb7d8a2fb2adc2c26daad694bc15dd0a8c173cfb96a624b"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/daily.tsv",
+      "bytes": 6371799,
+      "sha256": "69779c292f4136bc9c846471848a4048d8f60b7a277414d17176ac9e2ef487c6"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/format.tsv",
+      "bytes": 2048943,
+      "sha256": "27eed4ae9760fad69cbcfd7bc73104dd16593c094f2dc62861b5bbd4e56aaf3c"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/news.tsv",
+      "bytes": 4112733,
+      "sha256": "24f0a8ac7f6bb4e889cf6e39f119bb879c35086d40e53a3552e5f4bf5eb60486"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/social.tsv",
+      "bytes": 4046844,
+      "sha256": "8008d21e6983f0d526981e44acf51a2c729e9a575ff0ee8e62eb2e0eae8b098e"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/travel.tsv",
+      "bytes": 1990112,
+      "sha256": "a7107aeadc8600ad16e53a549e8237fd73cd873a51f282b728497c9a1babfe3d"
+    },
+    {
+      "path": "data/parallel/synthetic_en_zh/ui.tsv",
+      "bytes": 3830366,
+      "sha256": "d4c9610fad925ad5da37d7eaff6dd7fd9ee84519c991b8c23729273292d49121"
     }
   ],
-  "prebuilt_training_package": "pan-clean-v6.1",
+  "prebuilt_training_package": "pan-v7-nextgen",
   "optional_w3_pairs": 15402,
-  "optional_colloquial_pairs": 6947
+  "optional_colloquial_pairs": 20000,
+  "synthetic_en_zh_pairs": 172208,
+  "bible_web_pairs": 2508
 }

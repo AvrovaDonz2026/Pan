@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """
-Build Pan v2.1 / v3 Two-Stage Training Datasets from pan-clean-v6.1 sources:
-  - Stage 1 (train_v2_stage1_lex_warmup.tsv): 395k rows (lexical anchors + balanced natural sentences)
-  - Stage 2 (train_v2_stage2_natural.tsv):    380k rows (100% natural sentences, 31.6% Chat/Spoken incl. colloquial_en_zh)
-  - Guarantees 0 exact EN/ZH overlap, 0 13-word EN / 20-CJK ZH n-gram overlap against
-    valid_balanced_clean.tsv, valid_slices/*, and eval_slice_*.tsv, and 0 cross-file EN duplicates.
+Build Pan Next-Gen Balanced Two-Stage Training Datasets (pan-v7-nextgen):
+  - Incorporates clean-v6.1 sources, W3, colloquial_en_zh, 8 synthetic_en_zh pools,
+    and bible_en_zh_clean (21 total pools).
+  - Stage 1 (train_v2_stage1_lex_warmup.tsv): 560,000 rows (9.8% lexical anchors + 90.2% natural)
+  - Stage 2 (train_v2_stage2_natural.tsv):    540,000 rows (100% natural, max oversampling <= 1.50x)
+  - Also writes identical data/mix/stage2.tsv and data/mix/mix.json.
+  - Guarantees 0 exact EN/ZH overlap and 0 13-word EN / 20-CJK ZH n-gram overlap against
+    valid_balanced_clean.tsv, valid_slices/*, and eval_slice_*.tsv.
 """
 import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import sys
 from collections import Counter
 from pathlib import Path
@@ -18,6 +22,8 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, 'data')
 SRC = os.path.join(DATA, 'sources')
+PAR = os.path.join(DATA, 'parallel')
+SYN = os.path.join(PAR, 'synthetic_en_zh')
 
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -33,6 +39,9 @@ CTRL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 EDIT_PREFIX_RE = re.compile(r'^(?:将|把|请将|请把|应将|建议将|改为|替换为|修改为|修正为)')
 EDIT_VERB_RE = re.compile(r'(?:改为|替换为|修改为|修正为|删去)')
 EN_REVISE_PREFIX_RE = re.compile(r'^(?:revise\s+to\s+read|amend|replace)\b', re.IGNORECASE)
+ASCII_ALPHA_RE = re.compile(r'[A-Za-z]')
+CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+MAX_TOK_LEN = 192
 
 
 def is_edit_instruction_leak(en: str, zh: str) -> bool:
@@ -100,6 +109,17 @@ def load_eval_filters():
     return held_en, held_zh, ngrams, eval_files
 
 
+def load_optional_spm():
+    spm_path = os.path.join(DATA, 'pan_12k_v3.model')
+    if not os.path.exists(spm_path):
+        return None
+    try:
+        import sentencepiece as spm
+        return spm.SentencePieceProcessor(model_file=spm_path)
+    except Exception:
+        return None
+
+
 def filter_leak(rows: list, bl: set) -> list:
     return [(en, zh) for en, zh in rows if norm_key(en) not in bl and not is_edit_instruction_leak(en, zh)]
 
@@ -109,30 +129,59 @@ def filter_pool(
     held_en: set,
     held_zh: set,
     ngrams,
-    seen_en: set,
+    seen: set,
     stats: dict,
     name: str,
+    sp=None,
+    dedup_by_pair: bool = False,
 ) -> list:
     c = Counter()
     kept = []
     for en, zh in rows:
+        if not ASCII_ALPHA_RE.search(en) or not CJK_RE.search(zh):
+            c['bad_script'] += 1
+            continue
+        if '占位文本' in zh and 'placeholder' not in en.lower():
+            c['placeholder'] += 1
+            continue
+        if is_edit_instruction_leak(en, zh):
+            c['edit_leak'] += 1
+            continue
         ek = norm_key(en)
+        zk = normalized_dedup_key(zh)
         if ek in held_en:
             c['held_en'] += 1
-        elif normalized_dedup_key(zh) in held_zh:
+            continue
+        if zk in held_zh:
             c['held_zh'] += 1
-        elif is_edit_instruction_leak(en, zh):
-            c['edit_leak'] += 1
-        elif (
+            continue
+        if (
             is_decontaminated_hit(clean_text_q02(en, 'en'), *ngrams)
             or is_decontaminated_hit(clean_text_q02(zh, 'zh'), *ngrams)
         ):
             c['ngram_leak'] += 1
-        elif ek in seen_en:
+            continue
+        dedup_key = (ek, zk) if dedup_by_pair else ek
+        if dedup_key in seen:
             c['cross_dup'] += 1
-        else:
-            seen_en.add(ek)
-            kept.append((en, zh))
+            continue
+        seen.add(dedup_key)
+        kept.append((en, zh))
+
+    if sp is not None and kept:
+        filtered = []
+        chunk_size = 4096
+        for i in range(0, len(kept), chunk_size):
+            chunk = kept[i:i + chunk_size]
+            texts = [t for en, zh in chunk for t in (en, zh)]
+            encoded = sp.encode(texts, out_type=int, num_threads=4)
+            for (en, zh), x, y in zip(chunk, encoded[::2], encoded[1::2]):
+                if not x or not y or len(x) > MAX_TOK_LEN or len(y) + 1 > MAX_TOK_LEN:
+                    c['overlong'] += 1
+                else:
+                    filtered.append((en, zh))
+        kept = filtered
+
     c['input'] = len(rows)
     c['kept'] = len(kept)
     stats[name] = dict(c)
@@ -152,127 +201,195 @@ def sample_n(rows: list, n: int, rng: random.Random) -> list:
     return out
 
 
+def compute_avg_tgt_tokens(pools: dict, sp) -> dict:
+    if sp is None:
+        return {}
+    avg = {}
+    for name, rows in pools.items():
+        if not rows:
+            avg[name] = 0.0
+            continue
+        tot = 0
+        chunk_size = 4096
+        for i in range(0, len(rows), chunk_size):
+            zhs = [zh for _, zh in rows[i:i + chunk_size]]
+            enc = sp.encode(zhs, out_type=int, num_threads=4)
+            tot += sum(len(y) + 1 for y in enc)
+        avg[name] = tot / len(rows)
+    return avg
+
+
 def main():
     rng = random.Random(42)
     held_en, held_zh, ngrams, eval_files = load_eval_filters()
-    print(f'[init] eval files={len(eval_files)}, en_keys={len(held_en):,}, zh_keys={len(held_zh):,}')
+    sp = load_optional_spm()
+    print(
+        f'[init] eval files={len(eval_files)}, en_keys={len(held_en):,}, '
+        f'zh_keys={len(held_zh):,}, spm={"pan_12k_v3" if sp else "none"}'
+    )
 
     seen_en = set()
+    seen_lex_pair = set()
     filter_stats = {}
 
-    # Load all source pools in priority order (0 exact EN/ZH, 0 n-gram leak, 0 cross-file EN dup)
-    s_spoken_v21 = filter_pool(
-        load_2col(os.path.join(SRC, 'chat_v2_1_spoken_10k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'spoken_v21',
-    )
-    s_chat_v2 = filter_pool(
-        load_2col(os.path.join(SRC, 'chat_v2_wave1_10k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'chat_v2',
-    )
-    s_colloquial = filter_pool(
-        load_2col(os.path.join(DATA, 'parallel', 'colloquial_en_zh.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'colloquial_en_zh',
-    )
-    s_chat_50k = filter_pool(
-        load_2col(os.path.join(SRC, 'cc0_chat_social_50k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'chat_50k',
-    )
-    s_long_news = filter_pool(
-        load_2col(os.path.join(SRC, 'pan_pd_long_news_w2_17k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'long_news_w2',
-    )
-    s_dict_sent = filter_pool(
-        load_2col(os.path.join(SRC, 'pan_stage1_dict_sent_10k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'dict_sent',
-    )
-    s_pd_100k = filter_pool(
-        load_2col(os.path.join(SRC, 'pd_balanced_100k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'pd_100k',
-    )
-    s_ui_97k = filter_pool(
-        load_2col(os.path.join(SRC, 'train_97k_cleaned.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'ui_97k',
-    )
-    s_arxiv_201k = filter_pool(
-        load_2col(os.path.join(SRC, 'cc0_en_zh_201k.tsv')),
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'arxiv_201k',
-    )
+    pool_specs = [
+        # Spoken/Chat
+        ('chat_v2_1_spoken', os.path.join(SRC, 'chat_v2_1_spoken_10k.tsv'), 0, 1),
+        ('chat_v2_wave1',    os.path.join(SRC, 'chat_v2_wave1_10k.tsv'), 0, 1),
+        ('colloquial_v2',    os.path.join(PAR, 'colloquial_en_zh.tsv'), 0, 1),
+        ('syn_daily',        os.path.join(SYN, 'daily.tsv'), 0, 1),
+        ('syn_social',       os.path.join(SYN, 'social.tsv'), 0, 1),
+        ('syn_travel',       os.path.join(SYN, 'travel.tsv'), 0, 1),
+        ('cc0_chat_social',  os.path.join(SRC, 'cc0_chat_social_50k.tsv'), 0, 1),
+        # News/Long/Complex/Literary
+        ('syn_news',         os.path.join(SYN, 'news.tsv'), 0, 1),
+        ('syn_complex',      os.path.join(SYN, 'complex.tsv'), 0, 1),
+        ('long_news_w2',     os.path.join(SRC, 'pan_pd_long_news_w2_17k.tsv'), 0, 1),
+        ('long_news_w3',     os.path.join(SRC, 'pan_pd_long_news_w3_17k.tsv'), 0, 1),
+        ('bible_web',        os.path.join(SRC, 'bible_en_zh_clean.tsv'), 0, 1),
+        # General PD & Examples
+        ('dict_sent',        os.path.join(SRC, 'pan_stage1_dict_sent_10k.tsv'), 0, 1),
+        ('pd_balanced',      os.path.join(SRC, 'pd_balanced_100k.tsv'), 0, 1),
+        # Business/UI/Format/Legal/IT
+        ('syn_ui',           os.path.join(SYN, 'ui.tsv'), 0, 1),
+        ('syn_format',       os.path.join(SYN, 'format.tsv'), 0, 1),
+        ('syn_business',     os.path.join(SYN, 'business.tsv'), 0, 1),
+        ('train_97k',        os.path.join(SRC, 'train_97k_cleaned.tsv'), 0, 1),
+        # Academic STEM
+        ('arxiv_201k',       os.path.join(SRC, 'cc0_en_zh_201k.tsv'), 0, 1),
+    ]
 
-    # Stage 1 lexical anchors
+    pools = {}
+    for name, path, sc, tc in pool_specs:
+        pools[name] = filter_pool(
+            load_2col(path, src_col=sc, tgt_col=tc),
+            held_en, held_zh, ngrams, seen_en, filter_stats, name, sp=sp, dedup_by_pair=False,
+        )
+
+    # Stage 1 lexical anchors: dedup by (norm_en, norm_zh) to preserve polysemous senses
     s_dict_gloss = load_2col(os.path.join(SRC, 'pan_stage1_dict_gloss_10k.tsv'))
     s_dict_seed = load_2col(os.path.join(SRC, 'pan_pd_cc0_bilingual_dict_seed.tsv'), src_col=1, tgt_col=2)
     s_lex_all = filter_pool(
         s_dict_gloss + s_dict_seed,
-        held_en, held_zh, ngrams, seen_en, filter_stats, 'lex_anchors',
+        held_en, held_zh, ngrams, seen_lex_pair, filter_stats, 'lex_anchors', sp=sp, dedup_by_pair=True,
     )
 
-    print(
-        f'[sources] ui_97k={len(s_ui_97k):,}, chat_50k={len(s_chat_50k):,}, '
-        f'pd_100k={len(s_pd_100k):,}, arxiv_201k={len(s_arxiv_201k):,}'
-    )
-    print(
-        f'[sources] chat_v2={len(s_chat_v2):,}, spoken_v21={len(s_spoken_v21):,}, '
-        f'colloquial={len(s_colloquial):,}, dict_sent={len(s_dict_sent):,}, '
-        f'long_news={len(s_long_news):,}, lex_anchors={len(s_lex_all):,}'
-    )
+    print(f'[sources] total unique natural pairs={sum(len(v) for v in pools.values()):,}, lex_anchors={len(s_lex_all):,}')
     for k, v in filter_stats.items():
         dropped = v['input'] - v['kept']
-        if dropped:
-            print(f'[filter] {k:18s}: {v}')
+        print(f'[pool] {k:18s}: kept={v["kept"]:7d} / {v["input"]:7d} (dropped={dropped:5d})')
 
-    # Stage 1: Lexical Warmup + Broad Foundation (395,000 rows)
-    stage1_mix = {
-        'lex_anchors_18k': 55080,
-        'spoken_v21_11k': 21862,
-        'chat_v2_10k': 19996,
-        'dict_sent_10k': 19992,
-        'long_news_17k': 28000,
-        'chat_social_50k': 50661,
-        'pd_balanced_100k': 93749,
-        'ui_ent_cli_97k': 55000,
-        'arxiv_201k': 50660,
+    # Stage 1: Lexical Warmup + Broad Foundation (560,000 rows)
+    s1_spoken_fixed = {
+        'chat_v2_1_spoken': len(pools['chat_v2_1_spoken']),
+        'chat_v2_wave1': len(pools['chat_v2_wave1']),
+        'colloquial_v2': len(pools['colloquial_v2']),
+        'syn_daily': len(pools['syn_daily']),
+        'syn_social': len(pools['syn_social']),
+        'syn_travel': len(pools['syn_travel']),
     }
-    assert sum(stage1_mix.values()) == 395000
-    stage1 = (
-        sample_n(s_lex_all, stage1_mix['lex_anchors_18k'], rng)
-        + sample_n(s_spoken_v21, stage1_mix['spoken_v21_11k'], rng)
-        + sample_n(s_chat_v2, stage1_mix['chat_v2_10k'], rng)
-        + sample_n(s_dict_sent, stage1_mix['dict_sent_10k'], rng)
-        + sample_n(s_long_news, stage1_mix['long_news_17k'], rng)
-        + sample_n(s_chat_50k, stage1_mix['chat_social_50k'], rng)
-        + sample_n(s_pd_100k, stage1_mix['pd_balanced_100k'], rng)
-        + sample_n(s_ui_97k, stage1_mix['ui_ent_cli_97k'], rng)
-        + sample_n(s_arxiv_201k, stage1_mix['arxiv_201k'], rng)
-    )
+    s1_news_fixed = {
+        'syn_news': len(pools['syn_news']),
+        'syn_complex': len(pools['syn_complex']),
+        'bible_web': len(pools['bible_web']),
+        'long_news_w2': min(16000, len(pools['long_news_w2'])),
+    }
+    s1_biz_fixed = {
+        'syn_ui': len(pools['syn_ui']),
+        'syn_format': len(pools['syn_format']),
+        'syn_business': len(pools['syn_business']),
+    }
+    stage1_mix = {
+        'lex_anchors': 55000,
+        **s1_spoken_fixed,
+        'cc0_chat_social': 160000 - sum(s1_spoken_fixed.values()),
+        **s1_news_fixed,
+        'long_news_w3': 65000 - sum(s1_news_fixed.values()),
+        'dict_sent': len(pools['dict_sent']),
+        'pd_balanced': 105000 - len(pools['dict_sent']),
+        **s1_biz_fixed,
+        'train_97k': 100000 - sum(s1_biz_fixed.values()),
+        'arxiv_201k': 75000,
+    }
+    assert sum(stage1_mix.values()) == 560000, sum(stage1_mix.values())
+    assert all(v >= 0 for v in stage1_mix.values()), stage1_mix
+
+    stage1 = sample_n(s_lex_all, stage1_mix['lex_anchors'], rng)
+    for name, count in stage1_mix.items():
+        if name != 'lex_anchors':
+            stage1.extend(sample_n(pools[name], count, rng))
     rng.shuffle(stage1)
 
-    # Stage 2: Pure Natural Sentences (380,000 rows, ZERO bare dictionary glosses)
-    # Chat/Spoken total = 120,000 (31.6%), incorporating colloquial_en_zh at 1.0x
-    colloquial_n = min(len(s_colloquial), 6947)
-    stage2_mix = {
-        'spoken_v21_11k': 32793,
-        'chat_v2_10k': 24995,
-        'colloquial_en_zh': colloquial_n,
-        'chat_social_50k': 62212 - colloquial_n,
-        'long_news_17k': 28000,
-        'dict_sent_10k': 22925,
-        'pd_balanced_100k': 97000,
-        'ui_ent_cli_97k': 55000,
-        'arxiv_201k': 57075,
+    # Stage 2: Pure Natural Sentences (540,000 rows, ZERO bare dictionary glosses)
+    s2_spoken_fixed = {
+        'chat_v2_1_spoken': 13000,
+        'chat_v2_wave1': 12000,
+        'colloquial_v2': len(pools['colloquial_v2']),
+        'syn_daily': len(pools['syn_daily']),
+        'syn_social': len(pools['syn_social']),
+        'syn_travel': len(pools['syn_travel']),
     }
-    assert sum(stage2_mix.values()) == 380000
-    stage2 = (
-        sample_n(s_spoken_v21, stage2_mix['spoken_v21_11k'], rng)
-        + sample_n(s_chat_v2, stage2_mix['chat_v2_10k'], rng)
-        + sample_n(s_colloquial, stage2_mix['colloquial_en_zh'], rng)
-        + sample_n(s_chat_50k, stage2_mix['chat_social_50k'], rng)
-        + sample_n(s_long_news, stage2_mix['long_news_17k'], rng)
-        + sample_n(s_dict_sent, stage2_mix['dict_sent_10k'], rng)
-        + sample_n(s_pd_100k, stage2_mix['pd_balanced_100k'], rng)
-        + sample_n(s_ui_97k, stage2_mix['ui_ent_cli_97k'], rng)
-        + sample_n(s_arxiv_201k, stage2_mix['arxiv_201k'], rng)
-    )
+    s2_news_fixed = {
+        'syn_news': 22000,
+        'syn_complex': 14000,
+        'long_news_w2': 19500,
+        'bible_web': 3500,
+    }
+    s2_biz_fixed = {
+        'syn_ui': len(pools['syn_ui']),
+        'syn_format': 12000,
+        'syn_business': 13000,
+    }
+    stage2_mix = {
+        **s2_spoken_fixed,
+        'cc0_chat_social': 175000 - sum(s2_spoken_fixed.values()),
+        **s2_news_fixed,
+        'long_news_w3': 80000 - sum(s2_news_fixed.values()),
+        'dict_sent': 10000,
+        'pd_balanced': 97000,
+        **s2_biz_fixed,
+        'train_97k': 100000 - sum(s2_biz_fixed.values()),
+        'arxiv_201k': 78000,
+    }
+    assert sum(stage2_mix.values()) == 540000, sum(stage2_mix.values())
+    assert all(v >= 0 for v in stage2_mix.values()), stage2_mix
+
+    print('\n[stage2 oversampling check]')
+    for name, count in stage2_mix.items():
+        ratio = count / len(pools[name])
+        print(f'  {name:18s}: {count:6d} / {len(pools[name]):6d} ({ratio:.3f}x)')
+        assert ratio <= 1.50, f'Oversampling exceeded 1.50x for {name}: {ratio:.3f}x'
+
+    stage2 = []
+    for name, count in stage2_mix.items():
+        stage2.extend(sample_n(pools[name], count, rng))
     rng.shuffle(stage2)
+    stage2_unique = len(set(stage2))
+
+    # Domain summary for Stage 2 (row share + target-token share)
+    domain_groups = {
+        'spoken_chat': ['chat_v2_1_spoken', 'chat_v2_wave1', 'colloquial_v2', 'syn_daily', 'syn_social', 'syn_travel', 'cc0_chat_social'],
+        'news_long_complex_lit': ['syn_news', 'syn_complex', 'long_news_w2', 'long_news_w3', 'bible_web'],
+        'general_pd': ['dict_sent', 'pd_balanced'],
+        'biz_ui_format_legal': ['syn_ui', 'syn_format', 'syn_business', 'train_97k'],
+        'academic_stem': ['arxiv_201k'],
+    }
+    avg_tgt = compute_avg_tgt_tokens(pools, sp)
+    tot_est_tgt_tok = sum(stage2_mix[n] * avg_tgt[n] for n in stage2_mix) if avg_tgt else 0.0
+    stage2_domain_summary = {}
+    print('\n[stage2 domain summary]')
+    for dom, members in domain_groups.items():
+        dom_rows = sum(stage2_mix[n] for n in members)
+        dom_row_pct = 100.0 * dom_rows / len(stage2)
+        entry = {'rows': dom_rows, 'row_pct': round(dom_row_pct, 2)}
+        if tot_est_tgt_tok > 0:
+            dom_tok = sum(stage2_mix[n] * avg_tgt[n] for n in members)
+            entry['est_tgt_tokens'] = int(round(dom_tok))
+            entry['tgt_token_pct'] = round(100.0 * dom_tok / tot_est_tgt_tok, 2)
+            print(f'  {dom:22s}: {dom_rows:6d} rows ({dom_row_pct:5.2f}%) | est_tgt_tok={entry["est_tgt_tokens"]:10,d} ({entry["tgt_token_pct"]:5.2f}%)')
+        else:
+            print(f'  {dom:22s}: {dom_rows:6d} rows ({dom_row_pct:5.2f}%)')
+        stage2_domain_summary[dom] = entry
 
     p_s1 = os.path.join(DATA, 'train_v2_stage1_lex_warmup.tsv')
     p_s2 = os.path.join(DATA, 'train_v2_stage2_natural.tsv')
@@ -283,22 +400,44 @@ def main():
         for en, zh in stage2:
             f.write(f'{en}\t{zh}\n')
 
+    # Write identical data/mix/stage2.tsv and data/mix/mix.json
+    mix_dir = os.path.join(DATA, 'mix')
+    os.makedirs(mix_dir, exist_ok=True)
+    p_mix_s2 = os.path.join(mix_dir, 'stage2.tsv')
+    shutil.copyfile(p_s2, p_mix_s2)
+    mix_meta = {
+        'version': 'pan-v7-nextgen-stage2',
+        'total_rows': len(stage2),
+        'distinct_pairs': stage2_unique,
+        'seed': 42,
+        'counts': stage2_mix,
+        'domain_summary': stage2_domain_summary,
+    }
+    with open(os.path.join(mix_dir, 'mix.json'), 'w', encoding='utf-8') as f:
+        json.dump(mix_meta, f, indent=2, ensure_ascii=False)
+        f.write('\n')
+
     cfg = {
-        'version': 'pan-clean-v6.1-v2-mix-filtered',
+        'version': 'pan-v7-nextgen-balanced',
         'stage1_total': len(stage1),
+        'stage1_unique_pairs': len(set(stage1)),
         'stage1_mix': stage1_mix,
         'stage2_total': len(stage2),
+        'stage2_unique_pairs': stage2_unique,
         'stage2_mix': stage2_mix,
+        'stage2_domain_summary': stage2_domain_summary,
         'eval_blacklist_size': len(held_en),
         'eval_zh_blacklist_size': len(held_zh),
+        'max_tok_len': MAX_TOK_LEN,
         'filter_stats': filter_stats,
     }
     with open(os.path.join(DATA, 'sampling_config_v2.json'), 'w', encoding='utf-8') as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
         f.write('\n')
 
-    print(f'[done] Stage 1: {len(stage1):,} rows -> {p_s1}')
-    print(f'[done] Stage 2: {len(stage2):,} rows -> {p_s2}')
+    print(f'\n[done] Stage 1: {len(stage1):,} rows ({len(set(stage1)):,} distinct) -> {p_s1}')
+    print(f'[done] Stage 2: {len(stage2):,} rows ({stage2_unique:,} distinct) -> {p_s2}')
+    print(f'[done] Mix S2 : {len(stage2):,} rows -> {p_mix_s2}')
 
 
 if __name__ == '__main__':
