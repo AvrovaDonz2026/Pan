@@ -87,7 +87,8 @@ python3 train.py --mode train --decoder ssru \
   --spm_model "$PAN_DATA/data/pan_16k_v2.model" \
   --resume "$STAGE1_CKPT" --reset_scheduler --save_dir "work/ckpt/$ARM" \
   --max_len 192 --max_tokens 4096 --grad_accum 1 --max_steps 24000 --seed 43 \
-  --lr 3e-4 --warmup_steps 600 --label_smoothing 0.1 --ema --qat --qat_start_ratio 0.75
+  --lr 3e-4 --warmup_steps 600 --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
+  --label_smoothing 0.1 --ema --qat --qat_start_ratio 0.90
 ```
 
 按上述设置模拟分批，假设没有跳过更新，主组和等长组每轮各 3,377 批，24,000 步各处理 81,808,634 个目标 token。扩容组每轮 3,645 批，预计处理 81,854,624 个目标 token，相差约 0.06%。相同训练预算下，三组的领域分布和第一阶段已见过的样本占比仍会变化，后续评测应同时报告分领域结果。

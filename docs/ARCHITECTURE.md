@@ -223,7 +223,10 @@ flowchart LR
 窄宽度模型（`d_model=256`）的 SwiGLU 门控通道容易产生激活离群值，纯离线 PTQ 常造成 `0.5–1.5` COMET 掉点。Pan 在 `model.py` 与 `train.py` 中采用 **BF16/FP16 全量收敛 → 最后 10–15% 步数开启 QAT 尾段微调** 的两阶段策略：
 
 - **权重伪量化（`QATLinear` + STE）**：调用 `model.enable_qat(True)` 后，所有 `nn.Linear` 原地替换为 `QATLinear`（严格保持 `state_dict` 键名不变，且通过对象引用断言 `lm_head.weight is embed.weight` 确保词表共享不被破坏），前向执行 Per-Output-Channel 对称 INT8 伪量化（量化网格 `[-127, 127]`，`scale = max(|W_row|) / 127.0`），反向采用直通估计器（STE）。
-- **激活与敏感算子保护**：当前训练的激活伪量化采用整张量动态 quint8。编码器每层输出都会清零填充位置，减少填充对后续量化范围的影响。RMSNorm 归约、RoPE 旋转、SSRU 遗忘门及递归状态、交叉熵和 CTC 的 log-softmax 使用 FP32。线性投影仍可使用混合精度。
+- **激活与敏感算子保护**：新模型按 token 的最后一维独立计算动态 quint8 范围，保留零点和 STE；旧检查点沿用整张量范围。PyTorch Dynamic INT8 和 B580 静态校准仍按各自后端量化，不等同于训练时逐 token 伪量化。编码器逐层清零填充位置。RMSNorm 归约、RoPE、SSRU 门控和递归状态、交叉熵及 CTC log-softmax 使用 FP32。
+- **SSRU**：候选更新为 `u / sqrt(1 + mean(u²))`，逐 token 计算；每层的递归、交叉注意力和 FFN 三个残差分支均乘 `1/sqrt(3 × dec_layers)`，不缩放缓存状态。编码器仍按 `1/sqrt(2 × enc_layers)` 缩放。
+- **温度和绑定词表**：QK 归一化后仅对 Q 乘每头可学习增益（初始 1，限制在 `[0.25, 4]`），兼容缓存 K/V。输出投影对已经归一化的隐藏态使用 `γ × E[i] / ‖E[i]‖₂`，零行分母取 1。词表参数仍共享，初始化标准差仍为 0.02；短名单折叠行系数，CTC 反馈仍取原始输入向量。两类温度都不做权重衰减。标准 10+1 层、8 头非共享 SSRU 新增 89 个标量，不改变 MiB 级体积估算。
+- **学习率**：编码器、解码器和共享词表各有倍率，按倍率和是否衰减分组。可选 WSD 在预热和末段余弦衰减间保持峰值，按成功更新次数推进；两阶段 4080 脚本默认保留最后 40% 用于衰减，解码器使用半速。
 - **Shortlist 同步量化验证**：在 `translate_ssru_greedy` 与 `shortlist_and_quant.py` 中，被裁剪出的 `[K, 256]` Shortlist 权重子集同样经过逐行对称 INT8 量化，确保训练期假量化、PyTorch 验证与 Phase 4 原生 SIMD 内核之间的数值余弦相似度 `> 0.999`。
 
 ---

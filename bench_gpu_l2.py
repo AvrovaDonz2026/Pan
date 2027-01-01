@@ -193,6 +193,8 @@ def analyze_model_params(
             + _module_unique_params(model.dec_norm)
         )
 
+    if model.logit_scale is not None:
+        dec_params += model.logit_scale.numel()
     assert embed_params + enc_params + dec_params == total_params, (
         f"Param sum mismatch: {embed_params} + {enc_params} + {dec_params} != {total_params}"
     )
@@ -600,7 +602,7 @@ def _time_cuda_callable(fn, warmup: int, iters: int) -> Tuple[float, float]:
 def _make_ssru_step_fn(model, dec_layers, src_ids, tgt_len, sl_ids):
     """Fixed-shape decode loop suitable for both Eager and CUDAGraph capture."""
     b = src_ids.size(0)
-    sl_w = model.embed.weight.index_select(0, sl_ids)
+    _, sl_w = model._prepare_shortlist(sl_ids)
 
     def run():
         enc_out = model.encode(src_ids, src_mask=None)
@@ -624,13 +626,14 @@ def _make_ssru_step_fn(model, dec_layers, src_ids, tgt_len, sl_ids):
 
 def _make_ctc_refine_fn(model, src_ids, sl_ids):
     """Fixed-shape 2-step parallel CTC-Refine forward suitable for Eager & CUDAGraph."""
-    sl_w = model.embed.weight.index_select(0, sl_ids)
+    feedback = model.embed(sl_ids)
+    _, sl_w = model._prepare_shortlist(sl_ids)
 
     def run():
         enc_out = model.encode(src_ids, src_mask=None)
         h1, _ = model._ctc_step1_hidden(enc_out, src_mask=None)
         logits1 = F.linear(h1, sl_w)
-        draft_emb = model._ctc_refine_feedback_emb(logits1, shortlist_w=sl_w)
+        draft_emb = model._ctc_refine_feedback_emb(logits1, shortlist_w=feedback)
         h2 = model.refine_fuse(torch.cat([h1, draft_emb], dim=-1))
         rope = model._get_rope(h2.size(1), h2.device)
         for layer in model.refine_layers:

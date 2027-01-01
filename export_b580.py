@@ -687,7 +687,7 @@ class _DecoderStepStaticWrapper(nn.Module):
             cached_kv=(cached_k, cached_v),
         )
         # Full regular XMX GEMM over entire vocab (NO dynamic shortlist gather)
-        logits = self.model.lm_head(self.model.dec_norm(x))
+        logits = self.model.project_logits(self.model.dec_norm(x))
         return logits, new_state
 
 

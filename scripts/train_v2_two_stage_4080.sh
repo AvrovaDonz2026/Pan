@@ -4,7 +4,7 @@ set -euo pipefail
 # Pan DeepThinNMT v2.1 (494k clean) — Two-Stage RTX 4080 Training & 5+3 Domain Evaluation
 # Architecture: 10L+1L Unshared SSRU (d=256, n_heads=4, d_ff=512, V=16,384 Unigram, High-Recall Shortlist)
 #   Stage 1 (Lexical Warmup): 395k mix, 6,000 steps, lr=5e-4, FP32/BF16 + EMA
-#   Stage 2a (Natural Main + Late QAT): 380k pure natural sentences (0 bare glosses), 24,000 steps, --reset_scheduler, lr=3e-4, Late QAT (0.75) + EMA
+#   Stage 2a (Natural Main + Late QAT): 380k pure natural sentences (0 bare glosses), 24,000 steps, --reset_scheduler, lr=3e-4, Late QAT (0.90) + EMA
 #   Stage 2b (Optional Low-LR Polish): RUN_STAGE2B_POLISH=1 for +4,000 steps at lr=1e-4 (QAT active from step 0)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,6 +42,7 @@ python3 "${REPO_DIR}/train.py" \
   --epochs 5 \
   --max_steps 6000 \
   --lr 5e-4 \
+  --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
   --warmup_steps 500 \
   --min_lr_ratio 0.2 \
   --weight_decay 0.01 \
@@ -92,6 +93,7 @@ python3 "${REPO_DIR}/train.py" \
   --epochs 15 \
   --max_steps 24000 \
   --lr 3e-4 \
+  --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
   --warmup_steps 600 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \
@@ -100,7 +102,7 @@ python3 "${REPO_DIR}/train.py" \
   --ema \
   --ema_decay 0.999 \
   --qat \
-  --qat_start_ratio 0.75 \
+  --qat_start_ratio 0.90 \
   --save_dir "${STAGE2_DIR}" \
   --save_every 4000 \
   --log_every 100 \
@@ -137,6 +139,7 @@ if [[ "${RUN_STAGE2B_POLISH:-0}" == "1" ]]; then
     --epochs 5 \
     --max_steps 4000 \
     --lr 1e-4 \
+    --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
     --warmup_steps 150 \
     --min_lr_ratio 0.05 \
     --weight_decay 0.01 \

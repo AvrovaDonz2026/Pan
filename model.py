@@ -12,7 +12,7 @@ Features:
       * `ctc`        : 1-step parallel CTC decoder (linear upsampling + lightweight bidirectional layers + lexical shortlist).
       * `ctc_refine` : 2-step iterative refinement decoder (Step 1 CTC draft embedding feedback + Step 2
                        lightweight bidirectional refinement layers + lexical shortlist; joint CTC + Refine CTC training).
-  - Built-in lightweight QAT (per-channel symmetric INT8 weight + dynamic per-tensor quint8 activation STE via `enable_qat()`, with `unwrap_qat()` for clean Dynamic INT8 export).
+  - Lightweight QAT (per-channel INT8 weights + dynamic per-token quint8 activations with STE).
   - Tied-embedding safe initialization (`std=0.02`, `pad_id` zeroed).
 """
 
@@ -45,17 +45,15 @@ def fake_quant_per_channel_int8(weight: torch.Tensor, eps: float = 1e-8) -> torc
     return weight + (w_q - weight).detach()
 
 
-def fake_quant_per_tensor_quint8(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """
-    Dynamic per-tensor asymmetric quint8 [0, 255] activation fake quantization with STE,
-    matching PyTorch `quantize_dynamic` linear input quantization.
-    Computed in FP32 to prevent FP16 AMP underflow/NaN when clamping scale >= eps.
-    """
-    x_f = x.float()
-    x_det = x_f.detach()
-    zero = torch.zeros((), device=x.device, dtype=torch.float32)
-    x_min = torch.minimum(x_det.amin(), zero)
-    x_max = torch.maximum(x_det.amax(), zero)
+def fake_quant_activation_quint8(x: torch.Tensor, per_token: bool = True, eps: float = 1e-8) -> torch.Tensor:
+    """One FP32 affine grid per feature vector; old checkpoints used a single grid."""
+    x_f = x.detach().float()
+    if per_token:
+        x_min, x_max = torch.aminmax(x_f, dim=-1, keepdim=True)
+    else:
+        x_min, x_max = torch.aminmax(x_f)
+    x_min = x_min.clamp_max(0)
+    x_max = x_max.clamp_min(0)
     scale = ((x_max - x_min) / 255.0).clamp(min=eps)
     zp = torch.clamp(torch.round(-x_min / scale), 0.0, 255.0)
     x_q = ((torch.clamp(torch.round(x_f / scale + zp), 0.0, 255.0) - zp) * scale).to(x.dtype)
@@ -66,9 +64,11 @@ class QATLinear(nn.Linear):
     """
     Drop-in subclass of `nn.Linear` that preserves exact `state_dict` keys (`weight`, `bias`)
     and Parameter identity (crucial for tied embeddings), while applying per-channel INT8
-    weight fake quantization and optional dynamic per-tensor quint8 activation fake
+    weight fake quantization and optional dynamic quint8 activation fake
     quantization when `qat_enabled` is True.
     """
+
+    per_token = True
 
     def __init__(
         self,
@@ -103,7 +103,7 @@ class QATLinear(nn.Linear):
         return qat_mod
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        x = fake_quant_per_tensor_quint8(input) if (self.qat_enabled and self.quantize_activations) else input
+        x = fake_quant_activation_quint8(input, self.per_token) if self.qat_enabled and self.quantize_activations else input
         w = fake_quant_per_channel_int8(self.weight) if self.qat_enabled else self.weight
         return F.linear(x, w, self.bias)
 
@@ -230,6 +230,7 @@ class MultiHeadAttention(nn.Module):
         self.head_dim = d_model // n_heads
         self.use_rope = use_rope
         self.qk_norm = qk_norm
+        self.register_parameter("addr_scale", None)
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
@@ -248,6 +249,9 @@ class MultiHeadAttention(nn.Module):
         q = self.q_proj(q_in).view(b, t_q, self.n_heads, self.head_dim).transpose(1, 2)
         if self.qk_norm:
             q = normalize_qk(q)
+            if self.addr_scale is not None:
+                # Scale Q only: cached K/V remain independent of temperature.
+                q = q * self.addr_scale.clamp(0.25, 4.0).to(q.dtype)[None, :, None, None]
 
         if cached_kv is not None:
             k, v = cached_kv
@@ -304,6 +308,10 @@ class ThinEncoderLayer(nn.Module):
         return x
 
 
+def bound_ssru_update(u: torch.Tensor) -> torch.Tensor:
+    return u * torch.rsqrt(1.0 + u.square().mean(dim=-1, keepdim=True))
+
+
 class SSRU(nn.Module):
     """
     Simpler Simple Recurrent Unit (Bergamot / Marian style).
@@ -312,8 +320,9 @@ class SSRU(nn.Module):
       c_t = f_t * c_{t-1} + (1 - f_t) * (W_u x_t)
     """
 
-    def __init__(self, d_model: int):
+    def __init__(self, d_model: int, soft_bound: bool = True):
         super().__init__()
+        self.soft_bound = soft_bound
         self.proj = nn.Linear(d_model, d_model * 2, bias=True)
         nn.init.constant_(self.proj.bias[d_model:], 1.0)
 
@@ -326,6 +335,8 @@ class SSRU(nn.Module):
         # Keep the GEMM eligible for AMP. Sigmoid, 1-f and the recurrent
         # state need FP32 even when an incoming cached state is half precision.
         u, f_logits = self.proj(x).float().chunk(2, dim=-1)
+        if self.soft_bound:
+            u = bound_ssru_update(u)
         f = torch.sigmoid(f_logits)
 
         c = u.new_zeros(b, d) if state is None else state.float()
@@ -342,10 +353,12 @@ class SSRU(nn.Module):
 
 
 class SSRUDecoderLayer(nn.Module):
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, qk_norm: bool = False):
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.0, qk_norm: bool = False,
+                 soft_bound: bool = True, res_scale: float = 1.0):
         super().__init__()
+        self.res_scale = res_scale
         self.norm1 = RMSNorm(d_model)
-        self.ssru = SSRU(d_model)
+        self.ssru = SSRU(d_model, soft_bound)
         self.norm2 = RMSNorm(d_model)
         self.cross_attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=False, qk_norm=qk_norm)
         self.norm3 = RMSNorm(d_model)
@@ -360,9 +373,10 @@ class SSRUDecoderLayer(nn.Module):
         cached_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         r, new_state = self.ssru(self.norm1(x), state=ssru_state)
-        x = x + r
-        x = x + self.cross_attn(self.norm2(x), kv_in=enc_out, key_padding_mask=src_mask, cached_kv=cached_kv)
-        x = x + self.ffn(self.norm3(x))
+        x = torch.add(x, r, alpha=self.res_scale)
+        cross = self.cross_attn(self.norm2(x), kv_in=enc_out, key_padding_mask=src_mask, cached_kv=cached_kv)
+        x = torch.add(x, cross, alpha=self.res_scale)
+        x = torch.add(x, self.ffn(self.norm3(x)), alpha=self.res_scale)
         return x, new_state
 
 
@@ -394,6 +408,11 @@ class NMTConfig:
     unk_id: int = 3
     rope_base: float = 10000.0
     qk_norm: bool = False  # Checkpoints predating QK normalization use unnormalized attention.
+    qat_per_token: bool = True
+    ssru_soft_bound: bool = True
+    decoder_res_scale: bool = True
+    rms_tied_head: bool = True
+    learnable_qk: bool = True
 
     def __post_init__(self) -> None:
         if self.decoder_type not in VALID_DECODER_TYPES:
@@ -414,6 +433,9 @@ class NMTConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "NMTConfig":
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
+        # Missing flags identify checkpoints with the original equations and parameter set.
+        for name in ("qat_per_token", "ssru_soft_bound", "decoder_res_scale", "rms_tied_head", "learnable_qk"):
+            filtered.setdefault(name, False)
         return cls(**filtered)
 
 
@@ -442,7 +464,11 @@ class DeepThinNMT(nn.Module):
         # Switchable Decoder
         if cfg.decoder_type == "ssru":
             self.decoder_layers = nn.ModuleList([
-                SSRUDecoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
+                SSRUDecoderLayer(
+                    cfg.d_model, cfg.n_heads, cfg.d_ff, dropout=cfg.dropout, qk_norm=cfg.qk_norm,
+                    soft_bound=cfg.ssru_soft_bound,
+                    res_scale=(3 * cfg.dec_layers) ** -0.5 if cfg.decoder_res_scale else 1.0,
+                )
                 for _ in range(cfg.dec_layers)
             ])
         elif cfg.decoder_type == "ctc":
@@ -473,6 +499,11 @@ class DeepThinNMT(nn.Module):
         # Tied output projection (tied-embeddings-all)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.embed.weight
+        self.logit_scale = nn.Parameter(torch.ones(())) if cfg.rms_tied_head else None
+        if cfg.qk_norm and cfg.learnable_qk:
+            for module in self.modules():
+                if isinstance(module, MultiHeadAttention):
+                    module.addr_scale = nn.Parameter(torch.ones(module.n_heads))
 
         # RoPE cache sized for upsampled sequences
         rope_len = cfg.max_len * max(1, cfg.ctc_upsample)
@@ -483,6 +514,9 @@ class DeepThinNMT(nn.Module):
     def enable_qat(self, enabled: bool = True, quantize_activations: bool = True) -> int:
         """Enable or disable Weight + Activation INT8/quint8 fake quantization (STE) on all Linear layers."""
         n_layers = set_module_qat(self, enabled=enabled, quantize_activations=quantize_activations)
+        for module in self.modules():
+            if isinstance(module, QATLinear):
+                module.per_token = self.cfg.qat_per_token
         # Re-verify tied embedding pointer remains intact
         assert self.lm_head.weight is self.embed.weight, "Weight tying broken after QAT wrapping!"
         self.qat_enabled = enabled
@@ -523,6 +557,23 @@ class DeepThinNMT(nn.Module):
                 x = x.masked_fill(padding, 0)
         return self.enc_norm(x)
 
+    def output_scales(self, weight: torch.Tensor) -> Optional[torch.Tensor]:
+        """RMS(E) / sqrt(d) is row L2 normalization. Keep the zero blank row trainable."""
+        if self.logit_scale is None:
+            return None
+        norm = torch.linalg.vector_norm(weight.float(), dim=-1)
+        return self.logit_scale.float() / norm.masked_fill(norm == 0, 1.0)
+
+    def project_logits(self, h: torch.Tensor, scales: Optional[torch.Tensor] = None) -> torch.Tensor:
+        # h already passed through dec_norm or refine_norm. Retain the actual Linear
+        # call for QAT, dynamic INT8 packing and static activation calibration hooks.
+        logits = self.lm_head(h)
+        if self.logit_scale is None:
+            return logits
+        if scales is None:
+            scales = self.output_scales(self.embed.weight)
+        return logits * scales.to(logits.dtype)
+
     def forward_ssru(
         self,
         src_ids: torch.Tensor,
@@ -533,7 +584,7 @@ class DeepThinNMT(nn.Module):
         x = self.embed(tgt_in_ids)
         for layer in self.decoder_layers:
             x, _ = layer(x, enc_out, src_mask=src_mask)
-        return self.lm_head(self.dec_norm(x))
+        return self.project_logits(self.dec_norm(x))
 
     def _ctc_step1_hidden(
         self,
@@ -557,7 +608,7 @@ class DeepThinNMT(nn.Module):
         src_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         h1, up_mask = self._ctc_step1_hidden(enc_out, src_mask=src_mask)
-        logits1 = self.lm_head(h1)
+        logits1 = self.project_logits(h1)
         return h1, logits1, up_mask
 
     def forward_ctc(
@@ -611,7 +662,7 @@ class DeepThinNMT(nn.Module):
         rope = self._get_rope(h2.size(1), h2.device)
         for layer in self.refine_layers:
             h2 = layer(h2, src_mask=up_mask, rope=rope)
-        logits2 = self.lm_head(self.refine_norm(h2))
+        logits2 = self.project_logits(self.refine_norm(h2))
         return logits1, logits2
 
     def forward(
@@ -659,9 +710,17 @@ class DeepThinNMT(nn.Module):
                 blank_t = torch.tensor([blank_id], device=sl_ids.device, dtype=sl_ids.dtype)
                 sl_ids = torch.cat([blank_t, sl_ids], dim=0)
         sl_w = self.embed.weight.index_select(0, sl_ids)
+        scales = self.output_scales(sl_w)
         if self.qat_enabled:
             sl_w = fake_quant_per_channel_int8(sl_w)
+        if scales is not None:
+            sl_w = sl_w * scales.to(sl_w.dtype).unsqueeze(1)
         return sl_ids, sl_w
+
+    def _shortlist_logits(self, h: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if self.qat_enabled and self.qat_quantize_activations and self.cfg.qat_per_token:
+            h = fake_quant_activation_quint8(h)
+        return F.linear(h, weight)
 
     @torch.inference_mode()
     def translate_ssru_greedy(
@@ -682,6 +741,7 @@ class DeepThinNMT(nn.Module):
         out_tokens: List[int] = []
 
         sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=False)
+        scales = self.output_scales(self.embed.weight) if sl_w is None else None
 
         for _ in range(max_new_tokens):
             x = self.embed(cur)
@@ -689,10 +749,10 @@ class DeepThinNMT(nn.Module):
                 x, states[i] = layer(x, enc_out, src_mask=None, ssru_state=states[i], cached_kv=cached_kvs[i])
             h = self.dec_norm(x)[:, 0]  # [1, D]
             if sl_w is not None and sl_ids is not None:
-                logits = F.linear(h, sl_w)
+                logits = self._shortlist_logits(h, sl_w)
                 next_id = int(sl_ids[logits.argmax(dim=-1).item()].item())
             else:
-                logits = self.lm_head(h)
+                logits = self.project_logits(h, scales)
                 next_id = int(logits.argmax(dim=-1).item())
             if next_id == self.cfg.eos_id:
                 break
@@ -717,10 +777,10 @@ class DeepThinNMT(nn.Module):
         sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=True)
         h1, _ = self._ctc_step1_hidden(enc_out, src_mask=None)
         if sl_w is not None and sl_ids is not None:
-            logits = F.linear(h1, sl_w)
+            logits = self._shortlist_logits(h1, sl_w)
             raw_ids = sl_ids[logits.argmax(dim=-1)[0]].tolist()
         else:
-            logits = self.lm_head(h1)
+            logits = self.project_logits(h1)
             raw_ids = logits.argmax(dim=-1)[0].tolist()
         collapsed = self.ctc_collapse(raw_ids, blank_id=self.cfg.pad_id)
         t_dec = time.perf_counter() - t1
@@ -741,10 +801,12 @@ class DeepThinNMT(nn.Module):
         sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=True)
         h1, _ = self._ctc_step1_hidden(enc_out, src_mask=None)
         if sl_w is not None and sl_ids is not None:
-            logits1 = F.linear(h1, sl_w)
-            draft_emb = self._ctc_refine_feedback_emb(logits1, shortlist_w=sl_w)
+            logits1 = self._shortlist_logits(h1, sl_w)
+            # The feedback path consumes input embeddings, not normalized output rows.
+            feedback = self.embed(sl_ids) if self.cfg.rms_tied_head or self.cfg.qat_per_token else sl_w
+            draft_emb = self._ctc_refine_feedback_emb(logits1, shortlist_w=feedback)
         else:
-            logits1 = self.lm_head(h1)
+            logits1 = self.project_logits(h1)
             draft_emb = self._ctc_refine_feedback_emb(logits1)
         h2 = self.refine_fuse(torch.cat([h1, draft_emb], dim=-1))
         rope = self._get_rope(h2.size(1), h2.device)
@@ -753,10 +815,10 @@ class DeepThinNMT(nn.Module):
 
         h2_norm = self.refine_norm(h2)
         if sl_w is not None and sl_ids is not None:
-            logits2 = F.linear(h2_norm, sl_w)
+            logits2 = self._shortlist_logits(h2_norm, sl_w)
             raw_ids = sl_ids[logits2.argmax(dim=-1)[0]].tolist()
         else:
-            logits2 = self.lm_head(h2_norm)
+            logits2 = self.project_logits(h2_norm)
             raw_ids = logits2.argmax(dim=-1)[0].tolist()
         collapsed = self.ctc_collapse(raw_ids, blank_id=self.cfg.pad_id)
         t_dec = time.perf_counter() - t1

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Pan DeepThinNMT — Balanced 429k RTX 4080 Training & 5+3 Domain Slice Evaluation
 # Architecture: 10L+1L Unshared SSRU (d=256, n_heads=4, d_ff=512, V=16,384, high-recall shortlist)
-# Stage 1: 320k balanced epoch (arXiv=21.16%), 25,000 steps, max_len=192, Late QAT (0.75) + EMA
+# Stage 1: 320k balanced epoch (arXiv=21.16%), 25,000 steps, max_len=192, Late QAT (0.90) + EMA
 # Stage 2 (optional): 260k anneal epoch (arXiv=12.00%), +5,000 steps fresh low-LR schedule (--reset_scheduler)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,6 +40,7 @@ python3 "${REPO_DIR}/train.py" \
   --epochs 15 \
   --max_steps 25000 \
   --lr 5e-4 \
+  --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
   --warmup_steps 1000 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \
@@ -48,7 +49,7 @@ python3 "${REPO_DIR}/train.py" \
   --ema \
   --ema_decay 0.999 \
   --qat \
-  --qat_start_ratio 0.75 \
+  --qat_start_ratio 0.90 \
   --save_dir "${SAVE_DIR}" \
   --save_every 5000 \
   --log_every 100 \
@@ -84,6 +85,7 @@ if [[ "${RUN_STAGE2_ANNEAL:-0}" == "1" ]]; then
     --epochs 10 \
     --max_steps 5000 \
     --lr 1e-4 \
+    --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
     --warmup_steps 200 \
     --min_lr_ratio 0.05 \
     --weight_decay 0.01 \

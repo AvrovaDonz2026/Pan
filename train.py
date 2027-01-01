@@ -8,7 +8,7 @@ Supports:
                      or zero-dependency automatic fallback to UTF-8 ByteLevelTokenizer.
   - Modern training stack:
       * Fixed-sentence or padded-token-budget batches
-      * Cosine Warmup LR schedule
+      * Cosine or warmup-stable-decay schedule with module-specific LR scales
       * Label Smoothing (CE for SSRU; optional uniform smoothing for CTC / CTC-Refine)
       * Gradient accumulation (`--grad_accum`)
       * Optional EMA weights (`--ema` / `--ema_decay`)
@@ -229,6 +229,7 @@ class LengthBucketSampler(Sampler[List[int]]):
         self.shuffle = shuffle
         self.seed = seed
         self.epoch = 0
+        self.start_batch = 0
 
     def __iter__(self):
         rng = random.Random(self.seed + self.epoch)
@@ -245,8 +246,7 @@ class LengthBucketSampler(Sampler[List[int]]):
         batches = [indices[i : i + self.batch_size] for i in range(0, len(indices), self.batch_size)]
         if self.shuffle:
             rng.shuffle(batches)
-        for batch in batches:
-            yield batch
+        yield from islice(batches, self.start_batch, None)
 
     def __len__(self) -> int:
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
@@ -259,6 +259,7 @@ class TokenBudgetSampler(Sampler[List[int]]):
         self.shuffle = shuffle
         self.seed = seed
         self.epoch = 0
+        self.start_batch = 0
         self.buckets: Dict[int, List[int]] = {}
         for i, length in enumerate(lengths):
             if not 0 < length <= max_tokens:
@@ -295,7 +296,7 @@ class TokenBudgetSampler(Sampler[List[int]]):
         batches = [list(islice(rows, size)) for size in self.sizes]
         if self.shuffle:
             rng.shuffle(batches)
-        yield from batches
+        yield from islice(batches, self.start_batch, None)
 
 
 def make_batch_sampler(dataset, cfg: NMTConfig, args, shuffle: bool):
@@ -362,6 +363,24 @@ def get_cosine_schedule_with_warmup(
         return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def get_wsd_schedule(optimizer, warmup_steps, total_steps, min_lr_ratio, decay_ratio):
+    """LambdaLR index 0 sets the first update; the last update uses the floor."""
+    if not 0 <= warmup_steps < total_steps:
+        raise ValueError("WSD requires 0 <= warmup_steps < total_steps")
+    decay_steps = min(math.ceil(total_steps * decay_ratio), total_steps - warmup_steps)
+    stable_end = total_steps - decay_steps
+
+    def factor(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        if step < stable_end:
+            return 1.0
+        progress = min(1.0, (step - stable_end + 1) / decay_steps)
+        return min_lr_ratio + (1 - min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
 
 class ModelEMA:
@@ -546,14 +565,26 @@ def build_optimizer(model, args, resume_ckpt):
     previous = (resume_ckpt or {}).get("optimizer_state_dict")
     if previous and not args.reset_scheduler and len(previous["param_groups"]) == 1:
         return torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    decay, no_decay = [], []
-    for param in model.parameters():  # shared embedding / LM head appears exactly once
-        group = no_decay if param.ndim < 2 or param is model.embed.weight else decay
-        group.append(param)
-    return torch.optim.AdamW(
-        [{"params": decay, "weight_decay": args.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=args.lr, betas=(0.9, 0.95),
-    )
+    groups = {}
+    for name, param in model.named_parameters():  # tied embedding appears exactly once
+        if param is model.embed.weight:
+            scale = args.embed_lr_scale
+        elif name.startswith(("encoder_layers.", "enc_norm.")):
+            scale = args.encoder_lr_scale
+        else:  # Includes cross-attention, CTC/refinement and output temperature.
+            scale = args.decoder_lr_scale
+        decay = param.ndim >= 2 and param is not model.embed.weight
+        groups.setdefault((scale, decay), []).append(param)
+
+    # Keep decay before no-decay for legacy two-group Adam states. The first
+    # group is always the encoder so scheduler/logging conventions stay stable.
+    param_groups = []
+    for scale in dict.fromkeys((args.encoder_lr_scale, args.decoder_lr_scale, args.embed_lr_scale)):
+        for decay in (True, False):
+            if (scale, decay) in groups:
+                param_groups.append({"params": groups[scale, decay], "lr": args.lr * scale,
+                                     "weight_decay": args.weight_decay if decay else 0.0})
+    return torch.optim.AdamW(param_groups, lr=args.lr, betas=(0.9, 0.95))
 
 
 def gradient_norms(model: nn.Module) -> Dict[str, float]:
@@ -591,6 +622,9 @@ def save_checkpoint(
     epoch: int,
     best_loss: float,
     args: argparse.Namespace,
+    *,
+    scaler=None,
+    epoch_progress=None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -605,6 +639,10 @@ def save_checkpoint(
         "qat_enabled": model.qat_enabled,
         "qat_quantize_activations": getattr(model, "qat_quantize_activations", True),
         "args": vars(args),
+        "rng_state": torch.get_rng_state(),
+        "cuda_rng_state": torch.cuda.get_rng_state() if model.embed.weight.is_cuda else None,
+        "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
+        "epoch_progress": epoch_progress,
     }
     tmp_path = path.with_suffix(".pt.tmp")
     torch.save(payload, tmp_path)
@@ -714,6 +752,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--share_enc_layers", action="store_true", help="Share weights every 2 encoder layers")
     p.add_argument("--qk_norm", action=argparse.BooleanOptionalAction, default=True,
                    help="Normalize queries and keys per head for new models (default: enabled)")
+    p.add_argument("--learnable_qk", action=argparse.BooleanOptionalAction, default=True,
+                   help="Learn per-head QK gains when QK normalization is enabled")
+    p.add_argument("--rms_tied_head", action=argparse.BooleanOptionalAction, default=True,
+                   help="Normalize output rows and learn a shared logit scale")
+    p.add_argument("--ssru_soft_bound", action=argparse.BooleanOptionalAction, default=True,
+                   help="Smoothly bound the RMS of each SSRU update")
+    p.add_argument("--decoder_res_scale", action=argparse.BooleanOptionalAction, default=True,
+                   help="Scale each SSRU decoder residual by 1/sqrt(3 * dec_layers)")
+    p.add_argument("--qat_per_token", action=argparse.BooleanOptionalAction, default=True,
+                   help="Use an independent activation quantization grid per token")
     p.add_argument("--ctc_upsample", type=int, default=2)
     p.add_argument("--ctc_refine_layers", type=int, default=1)
     p.add_argument(
@@ -733,6 +781,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--max_steps", type=int, default=0, help="Stop after N optimizer steps (0 = full epochs)")
     p.add_argument("--lr", type=float, default=5e-4)
+    p.add_argument("--encoder_lr_scale", type=float, default=1.0)
+    p.add_argument("--decoder_lr_scale", type=float, default=1.0)
+    p.add_argument("--embed_lr_scale", type=float, default=1.0)
+    p.add_argument("--lr_schedule", choices=("cosine", "wsd"), default="cosine")
+    p.add_argument("--wsd_decay_ratio", type=float, default=0.2,
+                   help="Fraction of all steps reserved for WSD cosine decay")
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--warmup_steps", type=int, default=None, help="Default: warm up for 5%% of scheduled steps")
     p.add_argument("--min_lr_ratio", type=float, default=0.05)
@@ -779,13 +833,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
+    parser = build_arg_parser()
+    args = parser.parse_args()
     if args.max_tokens < 0 or min(args.max_len, args.batch_size, args.grad_accum, args.epochs) <= 0:
         raise ValueError("Require max_tokens >= 0 and positive max_len, batch_size, grad_accum and epochs")
     if not math.isfinite(args.grad_clip) or args.grad_clip <= 0:
         raise ValueError("--grad_clip must be positive and finite")
-    set_seed(args.seed)
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_enabled, amp_dtype, use_scaler = configure_amp(device, args)
     print(
@@ -804,9 +857,32 @@ def main() -> None:
             args.decoder = cfg.decoder_type
             args.ctc_upsample = cfg.ctc_upsample
             args.qk_norm = cfg.qk_norm
-        if not args.reset_scheduler and args.warmup_steps is None:
-            args.warmup_steps = resume_ckpt.get("args", {}).get("warmup_steps")
+        if not args.reset_scheduler:
+            # LambdaLR does not serialize the schedule closure. Rebuild it with
+            # the saved hyperparameters before loading the optimizer and step.
+            saved = resume_ckpt.get("args", {})
+            for key in ("lr", "warmup_steps", "min_lr_ratio", "lr_schedule", "wsd_decay_ratio",
+                        "encoder_lr_scale", "decoder_lr_scale", "embed_lr_scale"):
+                setattr(args, key, saved.get(key, parser.get_default(key)))
+            if resume_ckpt.get("rng_state") is not None:
+                args.seed = saved["seed"]
+                if resume_ckpt.get("epoch_progress"):
+                    for key in ("batch_size", "max_tokens", "grad_accum"):
+                        setattr(args, key, saved[key])
+            if args.lr_schedule == "wsd" and not args.max_steps:
+                args.max_steps = saved.get("max_steps", 0)
+            if saved.get("qat") and not resume_ckpt.get("qat_enabled"):
+                args.qat = True
+                args.qat_start_ratio = saved["qat_start_ratio"]
+                args.qat_weight_only = saved.get("qat_weight_only", False)
 
+    scales = (args.encoder_lr_scale, args.decoder_lr_scale, args.embed_lr_scale)
+    if not all(math.isfinite(s) and s > 0 for s in scales):
+        raise ValueError("LR scales must be positive and finite")
+    if not 0 <= args.min_lr_ratio <= 1 or not 0 < args.wsd_decay_ratio <= 1:
+        raise ValueError("Require min_lr_ratio in [0, 1] and wsd_decay_ratio in (0, 1]")
+
+    set_seed(args.seed)
     # 2. Build dataset & tokenizer
     pad_id, bos_id, eos_id, unk_id = 0, 1, 2, 3
     if args.mode == "smoke":
@@ -857,6 +933,11 @@ def main() -> None:
             decoder_type=args.decoder,
             share_enc_layers=args.share_enc_layers,
             qk_norm=args.qk_norm,
+            learnable_qk=args.learnable_qk,
+            rms_tied_head=args.rms_tied_head,
+            ssru_soft_bound=args.ssru_soft_bound,
+            decoder_res_scale=args.decoder_res_scale,
+            qat_per_token=args.qat_per_token,
             ctc_upsample=args.ctc_upsample,
             ctc_refine_layers=args.ctc_refine_layers,
             ctc_refine_topk=args.ctc_refine_topk,
@@ -888,6 +969,8 @@ def main() -> None:
     train_loader = DataLoader(
         train_ds,
         batch_sampler=train_sampler,
+        # Recreating an iterator mid-epoch must not consume the dropout RNG.
+        generator=torch.Generator().manual_seed(args.seed),
         collate_fn=collate_fn,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
@@ -913,12 +996,14 @@ def main() -> None:
           f"max_tokens={args.max_tokens}, warmup={args.warmup_steps}, qk_norm={cfg.qk_norm}")
 
     optimizer = build_optimizer(model, args, resume_ckpt)
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        warmup_steps=args.warmup_steps,
-        total_steps=total_steps,
-        min_lr_ratio=args.min_lr_ratio,
-    )
+    print(f"[Train] schedule={args.lr_schedule}, lr_scales(enc/dec/embed)={scales}, "
+          f"learnable_qk={cfg.learnable_qk and cfg.qk_norm}, rms_tied_head={cfg.rms_tied_head}, "
+          f"ssru_soft_bound={cfg.ssru_soft_bound}, decoder_res_scale={cfg.decoder_res_scale}, "
+          f"qat_per_token={cfg.qat_per_token}")
+    if args.lr_schedule == "wsd":
+        scheduler = get_wsd_schedule(optimizer, args.warmup_steps, total_steps, args.min_lr_ratio, args.wsd_decay_ratio)
+    else:
+        scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, total_steps, args.min_lr_ratio)
     scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
     ema_decay = args.ema_decay if args.ema_decay > 0.0 else (0.999 if args.ema else 0.0)
@@ -927,6 +1012,7 @@ def main() -> None:
         print(f"[EMA] Enabled with decay={ema_decay}")
 
     # 6. Restore states if resuming
+    progress = None
     global_step = 0
     start_epoch = 1
     best_loss = float("inf")
@@ -947,7 +1033,14 @@ def main() -> None:
             if "scheduler_state_dict" in resume_ckpt:
                 scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
             global_step = int(resume_ckpt.get("step", 0))
-            start_epoch = int(resume_ckpt.get("epoch", 0)) + 1
+            progress = resume_ckpt.get("epoch_progress")
+            start_epoch = int(resume_ckpt.get("epoch", 0)) + (0 if progress else 1)
+            if scaler is not None and resume_ckpt.get("scaler_state_dict"):
+                scaler.load_state_dict(resume_ckpt["scaler_state_dict"])
+            if "rng_state" in resume_ckpt:
+                torch.set_rng_state(resume_ckpt["rng_state"])
+            if device.type == "cuda" and resume_ckpt.get("cuda_rng_state") is not None:
+                torch.cuda.set_rng_state(resume_ckpt["cuda_rng_state"])
             best_loss = float(resume_ckpt.get("best_loss", float("inf")))
             # Ensure epoch loop runs whenever remaining steps > 0 or user resumed past args.epochs
             if start_epoch > args.epochs and args.max_steps == 0:
@@ -1008,9 +1101,17 @@ def main() -> None:
     while (global_step < args.max_steps if args.max_steps > 0 else epoch < args.epochs):
         epoch += 1
         train_sampler.epoch = epoch - 1
-        epoch_sums = {"loss": 0.0, "loss_step1": 0.0, "loss_step2": 0.0}
-        epoch_tokens = 0
+        if progress:
+            consumed = progress["batches"]
+            epoch_sums = progress["sums"]
+            epoch_tokens = progress["tokens"]
+            progress = None
+        else:
+            consumed = epoch_tokens = 0
+            epoch_sums = {"loss": 0.0, "loss_step1": 0.0, "loss_step2": 0.0}
+        train_sampler.start_batch = consumed
         for window, counts in accumulation_windows(train_loader, cfg, args.grad_accum):
+            consumed += len(window)
             if args.qat and not model.qat_enabled and qat_start_step is not None and global_step >= qat_start_step:
                 n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
                 if ema is not None:
@@ -1101,7 +1202,8 @@ def main() -> None:
             if save_dir is not None and args.save_every > 0 and global_step % args.save_every == 0:
                 save_checkpoint(
                     save_dir / f"step_{global_step:06d}.pt",
-                    model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
+                    model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler,
+                    epoch_progress={"batches": consumed, "tokens": epoch_tokens, "sums": epoch_sums},
                 )
 
             if args.max_steps > 0 and global_step >= args.max_steps:
@@ -1144,12 +1246,12 @@ def main() -> None:
                 if ema is not None:
                     ema.apply_shadow(model)
                 save_checkpoint(
-                    save_dir / "best.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
+                    save_dir / "best.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler
                 )
                 if ema is not None:
                     ema.restore(model)
             save_checkpoint(
-                save_dir / "latest.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args
+                save_dir / "latest.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler
             )
 
     if args.mode == "smoke":

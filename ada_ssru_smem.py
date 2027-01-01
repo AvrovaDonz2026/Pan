@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model import normalize_qk
+from model import bound_ssru_update, normalize_qk
 
 try:
     import triton
@@ -421,6 +421,12 @@ class AdaSSRUFastDecoder(nn.Module):
         self.use_triton = bool(use_triton and HAS_TRITON)
 
         layer = model.decoder_layers[0]
+        self.soft_bound = layer.ssru.soft_bound
+        self.res_scale = layer.res_scale
+        gain = layer.cross_attn.addr_scale
+        if gain is not None:
+            gain = gain.detach().clamp(0.25, 4.0).to(dtype)[None, :, None, None]
+        self.register_buffer("q_gain", gain, persistent=False)
         self.eps1 = float(layer.norm1.eps)
         self.eps2 = float(layer.norm2.eps)
         self.eps3 = float(layer.norm3.eps)
@@ -469,6 +475,20 @@ class AdaSSRUFastDecoder(nn.Module):
         # Tied embedding / LM head (`[V, D]` = 8.0 MiB FP16; fits inside 4080 64 MiB L2 too)
         embed_w = model.embed.weight.detach().to(device=device, dtype=dtype).contiguous()
         self.register_buffer("embed_w", embed_w, persistent=False)
+        with torch.no_grad():
+            scales = model.output_scales(embed_w)
+        self.register_buffer("logit_scales", scales.to(dtype) if scales is not None else None, persistent=False)
+
+    def shortlist_weights(self, ids):
+        rows = self.embed_w.index_select(0, ids)
+        if self.logit_scales is not None:
+            rows.mul_(self.logit_scales.index_select(0, ids).unsqueeze(1))
+        return rows
+
+    def _query(self, q):
+        if self.qk_norm:
+            q = normalize_qk(q)
+        return q if self.q_gain is None else q * self.q_gain
 
     def packed_decoder_bytes(self) -> int:
         return int(self.packed_decoder_weights.numel() * self.packed_decoder_weights.element_size())
@@ -490,11 +510,14 @@ class AdaSSRUFastDecoder(nn.Module):
         B = cur_ids.size(0)
         x = F.embedding(cur_ids, self.embed_w)  # [B, D]
 
-        if self.use_triton and x.is_cuda:
+        fused = self.use_triton and x.is_cuda
+        if fused:
             block_b = _select_block_b(B)
             grid_b = triton.cdiv(B, block_b)
 
-            # 1. Fused RMSNorm + SSRU + Residual (1 kernel)
+        # The tiled kernel owns only 64 channels; a bounded candidate needs a
+        # reduction over the entire row, never one independent bound per tile.
+        if fused and not self.soft_bound and self.res_scale == 1.0:
             x1 = torch.empty_like(x)
             new_state = torch.empty_like(ssru_state)
             _fused_rmsnorm_ssru_step_kernel[(grid_b, triton.cdiv(self.d_model, 64))](
@@ -507,6 +530,16 @@ class AdaSSRUFastDecoder(nn.Module):
                 num_warps=4, num_stages=2,
             )
 
+        else:
+            r1 = self._rmsnorm_ref(x, self.norm1_w, self.eps1)
+            u = torch.addmm(self.b_u, r1, self.w_u_t).float()
+            if self.soft_bound:
+                u = bound_ssru_update(u)
+            f = torch.sigmoid(torch.addmm(self.b_f, r1, self.w_f_t).float())
+            new_state = f * ssru_state.float() + (1.0 - f) * u
+            x1 = torch.add(x, new_state.to(x.dtype), alpha=self.res_scale)
+
+        if fused:
             # 2. Fused RMSNorm + Q_proj (1 kernel) -> SDPA -> fused addmm O_proj + Residual
             q_flat = torch.empty_like(x1)
             _fused_rmsnorm_linear_kernel[(grid_b, triton.cdiv(self.d_model, 64))](
@@ -517,11 +550,10 @@ class AdaSSRUFastDecoder(nn.Module):
                 num_warps=4, num_stages=2,
             )
             q = q_flat.view(B, self.n_heads, 1, self.head_dim)
-            if self.qk_norm:
-                q = normalize_qk(q)
+            q = self._query(q)
             attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0)
             attn_flat = attn.view(B, self.d_model)
-            x2 = torch.addmm(x1, attn_flat, self.w_o_t)
+            x2 = torch.addmm(x1, attn_flat, self.w_o_t, alpha=self.res_scale)
 
             # 3. Fused RMSNorm + SwiGLU(gate_up) + SiLU*up (1 kernel) -> fused addmm Down + Residual
             ffn_mid = torch.empty((B, self.d_ff), dtype=x2.dtype, device=x2.device)
@@ -532,26 +564,18 @@ class AdaSSRUFastDecoder(nn.Module):
                 D=self.d_model, D_FF=self.d_ff, BLOCK_B=block_b, BLOCK_N=64,
                 num_warps=4, num_stages=2,
             )
-            x3 = torch.addmm(x2, ffn_mid, self.w_down_t)
+            x3 = torch.addmm(x2, ffn_mid, self.w_down_t, alpha=self.res_scale)
             return x3, new_state
 
         # Exact PyTorch fallback (for CPU smoke tests or non-Triton environments)
-        r1 = self._rmsnorm_ref(x, self.norm1_w, self.eps1)
-        u = r1 @ self.w_u_t + self.b_u
-        f = torch.sigmoid(r1 @ self.w_f_t + self.b_f)
-        new_state = f * ssru_state + (1.0 - f) * u
-        x1 = x + new_state
-
         r2 = self._rmsnorm_ref(x1, self.norm2_w, self.eps2)
-        q = (r2 @ self.w_q_t).view(B, self.n_heads, 1, self.head_dim)
-        if self.qk_norm:
-            q = normalize_qk(q)
+        q = self._query((r2 @ self.w_q_t).view(B, self.n_heads, 1, self.head_dim))
         attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0).view(B, self.d_model)
-        x2 = x1 + attn @ self.w_o_t
+        x2 = torch.addmm(x1, attn, self.w_o_t, alpha=self.res_scale)
 
         r3 = self._rmsnorm_ref(x2, self.norm3_w, self.eps3)
         h_mid = F.silu(r3 @ self.w_gate_t) * (r3 @ self.w_up_t)
-        x3 = x2 + h_mid @ self.w_down_t
+        x3 = torch.addmm(x2, h_mid, self.w_down_t, alpha=self.res_scale)
         return x3, new_state
 
     @torch.inference_mode()
@@ -584,6 +608,8 @@ class AdaSSRUFastDecoder(nn.Module):
 
         h_norm = self._rmsnorm_ref(x3, self.dec_norm_w, self.eps_dec)
         logits = F.linear(h_norm, self.embed_w)
+        if self.logit_scales is not None:
+            logits.mul_(self.logit_scales)
         return logits, new_state
 
 
@@ -607,11 +633,11 @@ class AdaCUDAGraphStepRunner:
     ) -> None:
         self.stream = stream or torch.cuda.Stream(device=device)
         self.static_cur = torch.ones((B,), dtype=torch.long, device=device)
-        self.static_state = torch.zeros((B, D), dtype=dtype, device=device)
+        self.static_state = torch.zeros((B, D), dtype=torch.float32, device=device)
         self.static_k = cached_k
         self.static_v = cached_v
         self.static_next = torch.empty((B,), dtype=torch.long, device=device)
-        self.static_new_state = torch.empty((B, D), dtype=dtype, device=device)
+        self.static_new_state = torch.empty_like(self.static_state)
 
         # Warmup on capture stream
         with torch.cuda.stream(self.stream):
@@ -665,7 +691,7 @@ class AdaSSRUTranslator:
             self.src = torch.full((1, cfg.max_len), cfg.pad_id, device=device, dtype=torch.long)
             self.valid = torch.ones_like(self.src, dtype=torch.bool)
             self.cur = torch.full((1,), cfg.bos_id, device=device, dtype=torch.long)
-            self.state = torch.zeros(1, cfg.d_model, dtype=torch.float16, device=device)
+            self.state = torch.zeros(1, cfg.d_model, dtype=torch.float32, device=device)
             self.tokens = torch.empty(8, dtype=torch.long, device=device)
             self.start, self.encoded, self.end = (torch.cuda.Event(enable_timing=True) for _ in range(3))
             self.encoder = self._capture(self._encode)
@@ -698,7 +724,7 @@ class AdaSSRUTranslator:
         ids = weights = None
         if capacity:
             ids = self.cur.new_zeros(capacity)
-            weights = self.state.new_zeros((self.cfg.d_model, capacity))
+            weights = self.decoder.embed_w.new_zeros((self.cfg.d_model, capacity))
 
         def chunk():
             cur, state = self.cur, self.state
@@ -736,7 +762,7 @@ class AdaSSRUTranslator:
                 ids[:n].copy_(sl)
                 # Repeat the first candidate so padding cannot introduce a new winner.
                 ids[n:].copy_(sl[:1])
-                weights.copy_(self.decoder.embed_w.index_select(0, ids).t())
+                weights.copy_(self.decoder.shortlist_weights(ids).t())
             self.cur.fill_(self.cfg.bos_id)
             self.state.zero_()
             out = []

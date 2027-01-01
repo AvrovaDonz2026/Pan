@@ -45,12 +45,14 @@ def load_model(checkpoint: Optional[str], use_ema: bool, share_enc_layers: bool)
         ckpt = torch.load(checkpoint, map_location="cpu", weights_only=False)
         cfg = NMTConfig.from_dict(ckpt.get("config") or ckpt["cfg"])
         model = DeepThinNMT(cfg)
-        state = ckpt.get("ema_state_dict") if (use_ema and "ema_state_dict" in ckpt) else ckpt.get("model_state_dict", ckpt)
-        # Handle QAT checkpoints cleanly
-        if any(".linear." in k for k in state.keys()):
-            model.enable_qat(True)
-        model.load_state_dict(state, strict=False)
-        model.unwrap_qat()
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        if use_ema:
+            if not ckpt.get("ema_state_dict"):
+                raise ValueError("--use_ema requires an EMA checkpoint")
+            shadow = ckpt["ema_state_dict"]["shadow"]
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    param.copy_(shadow[name])
         meta = {"source": checkpoint, "use_ema": use_ema, "cfg": cfg.to_dict()}
     else:
         cfg = NMTConfig(
@@ -91,7 +93,7 @@ def check_numerical_parity(
     h_ref, state_ref = ref_model.decoder_layers[0](
         x_ref, enc_out, src_mask=None, ssru_state=init_state, cached_kv=(cached_k, cached_v)
     )
-    logits_ref = ref_model.lm_head(ref_model.dec_norm(h_ref))[:, 0]
+    logits_ref = ref_model.project_logits(ref_model.dec_norm(h_ref))[:, 0]
 
     # Fast Ada SMEM step
     logits_fast, state_fast = fast_dec.step_logits(cur_ids, init_state, cached_k, cached_v)
@@ -144,7 +146,8 @@ def run_gpu_benchmarks(
     device = torch.device("cuda")
     model = model.to(device=device, dtype=dtype).eval()
     fast_dec = AdaSSRUFastDecoder(model, dtype=dtype, use_triton=True).to(device)
-    shortlist_w_t = fast_dec.embed_w[:shortlist_k].t().contiguous()
+    shortlist_w_t = fast_dec.shortlist_weights(torch.arange(shortlist_k, device=device)).t().contiguous()
+    scales = model.output_scales(model.embed.weight)
 
     parity = check_numerical_parity(model, fast_dec, device=device, dtype=dtype)
     print(f"[Parity Check] {parity}")
@@ -168,7 +171,7 @@ def run_gpu_benchmarks(
             for _ in range(decode_steps):
                 x = model.embed(cur)
                 h, st = model.decoder_layers[0](x, enc_out, src_mask=None, ssru_state=st, cached_kv=(cached_k, cached_v))
-                logits = model.lm_head(model.dec_norm(h))[:, 0]
+                logits = model.project_logits(model.dec_norm(h), scales)[:, 0]
                 cur = logits.argmax(dim=-1, keepdim=True)
 
         p50_eager, p99_eager = _time_cuda(run_eager, warmup, iters)
@@ -177,7 +180,7 @@ def run_gpu_benchmarks(
         def pt_step(cur_1d, st, ck, cv):
             x = model.embed(cur_1d.unsqueeze(1))
             h, ns = model.decoder_layers[0](x, enc_out, src_mask=None, ssru_state=st, cached_kv=(ck, cv))
-            nxt = model.lm_head(model.dec_norm(h))[:, 0].argmax(dim=-1)
+            nxt = model.project_logits(model.dec_norm(h), scales)[:, 0].argmax(dim=-1)
             return nxt, ns
 
         cg_pt = AdaCUDAGraphStepRunner(pt_step, B, model.cfg.d_model, cached_k, cached_v, dtype, device, stream)
