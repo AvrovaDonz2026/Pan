@@ -27,9 +27,11 @@ python3 "${REPO_DIR}/train.py" \
   --max_len 128 \
   --dropout 0.05 \
   --batch_size 128 \
+  --max_tokens "${MAX_TOKENS:-4096}" \
   --grad_accum 1 \
   --max_steps 15000 \
   --lr 5e-4 \
+  --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5 \
   --warmup_steps 600 \
   --min_lr_ratio 0.05 \
   --weight_decay 0.01 \
@@ -38,7 +40,7 @@ python3 "${REPO_DIR}/train.py" \
   --ema \
   --ema_decay 0.999 \
   --qat \
-  --qat_start_ratio 0.75 \
+  --qat_start_ratio 0.90 \
   --save_dir "${SAVE_DIR}" \
   --save_every 3000 \
   --log_every 100 \

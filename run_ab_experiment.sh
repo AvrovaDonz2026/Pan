@@ -43,6 +43,7 @@ Optional Tuning Overrides (正式模式):
   EPOCHS        基础训练轮数（默认 10）
   QAT_EPOCHS    QAT 微调追加轮数（默认 2）
   BATCH_SIZE    微批大小（默认 128）
+  MAX_TOKENS    每侧填充 token 预算（默认 4096；设 0 回退固定句数 BATCH_SIZE）
   GRAD_ACCUM    梯度累积步数（默认 2）
   LR            基础训练学习率（默认 5e-4）
   QAT_LR        QAT 微调学习率（默认 1e-4）
@@ -219,6 +220,7 @@ run_formal_mode() {
   local epochs="${EPOCHS:-10}"
   local qat_epochs="${QAT_EPOCHS:-2}"
   local batch_size="${BATCH_SIZE:-128}"
+  local max_tokens="${MAX_TOKENS:-4096}"
   local grad_accum="${GRAD_ACCUM:-2}"
   local lr="${LR:-5e-4}"
   local qat_lr="${QAT_LR:-1e-4}"
@@ -291,6 +293,7 @@ run_formal_mode() {
       --decoder "${dec}" \
       "${arch_args[@]}" \
       --batch_size "${batch_size}" \
+      --max_tokens "${max_tokens}" \
       --grad_accum "${grad_accum}" \
       --epochs "${epochs}" \
       --lr "${lr}" \
@@ -316,6 +319,7 @@ run_formal_mode() {
       --decoder "${dec}" \
       "${arch_args[@]}" \
       --batch_size "${batch_size}" \
+      --max_tokens "${max_tokens}" \
       --grad_accum "${grad_accum}" \
       --epochs "${qat_epochs}" \
       --lr "${qat_lr}" \

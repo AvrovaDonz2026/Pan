@@ -289,11 +289,12 @@ class MultiHeadAttention(nn.Module):
 class ThinEncoderLayer(nn.Module):
     """Pre-RMSNorm + RoPE Multi-Head Attention + SwiGLU FFN with DeepNorm residual scaling."""
 
-    def __init__(self, d_model: int, n_heads: int, d_ff: int, res_scale: float = 1.0, dropout: float = 0.0, qk_norm: bool = False):
+    def __init__(self, d_model: int, n_heads: int, d_ff: int, res_scale: float = 1.0, dropout: float = 0.0,
+                 qk_norm: bool = False, use_internal_norms: bool = True):
         super().__init__()
-        self.norm1 = RMSNorm(d_model)
+        self.norm1 = RMSNorm(d_model) if use_internal_norms else None
         self.attn = MultiHeadAttention(d_model, n_heads, dropout=dropout, use_rope=True, qk_norm=qk_norm)
-        self.norm2 = RMSNorm(d_model)
+        self.norm2 = RMSNorm(d_model) if use_internal_norms else None
         self.ffn = SwiGLUFFN(d_model, d_ff, dropout=dropout)
         self.res_scale = res_scale
 
@@ -302,9 +303,14 @@ class ThinEncoderLayer(nn.Module):
         x: torch.Tensor,
         src_mask: Optional[torch.Tensor],
         rope: Tuple[torch.Tensor, torch.Tensor],
+        norm1: Optional[nn.Module] = None,
+        norm2: Optional[nn.Module] = None,
     ) -> torch.Tensor:
-        x = x + self.res_scale * self.attn(self.norm1(x), key_padding_mask=src_mask, rope=rope)
-        x = x + self.res_scale * self.ffn(self.norm2(x))
+        n1 = self.norm1 if norm1 is None else norm1
+        n2 = self.norm2 if norm2 is None else norm2
+        assert n1 is not None and n2 is not None, "Encoder layer norms must be provided"
+        x = x + self.res_scale * self.attn(n1(x), key_padding_mask=src_mask, rope=rope)
+        x = x + self.res_scale * self.ffn(n2(x))
         return x
 
 
@@ -413,6 +419,8 @@ class NMTConfig:
     decoder_res_scale: bool = True
     rms_tied_head: bool = True
     learnable_qk: bool = True
+    depth_scaled_init: bool = True
+    unshared_enc_norms: bool = True
 
     def __post_init__(self) -> None:
         if self.decoder_type not in VALID_DECODER_TYPES:
@@ -434,7 +442,10 @@ class NMTConfig:
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
         # Missing flags identify checkpoints with the original equations and parameter set.
-        for name in ("qat_per_token", "ssru_soft_bound", "decoder_res_scale", "rms_tied_head", "learnable_qk"):
+        for name in (
+            "qat_per_token", "ssru_soft_bound", "decoder_res_scale", "rms_tied_head",
+            "learnable_qk", "depth_scaled_init", "unshared_enc_norms",
+        ):
             filtered.setdefault(name, False)
         return cls(**filtered)
 
@@ -455,10 +466,22 @@ class DeepThinNMT(nn.Module):
         # DeepNorm-style residual scaling for stable deep-thin encoder training
         res_scale = 1.0 / math.sqrt(2.0 * cfg.enc_layers)
         num_unique_enc = (cfg.enc_layers + 1) // 2 if cfg.share_enc_layers else cfg.enc_layers
+        use_unshared_norms = cfg.share_enc_layers and cfg.unshared_enc_norms
         self.encoder_layers = nn.ModuleList([
-            ThinEncoderLayer(cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=res_scale, dropout=cfg.dropout, qk_norm=cfg.qk_norm)
+            ThinEncoderLayer(
+                cfg.d_model, cfg.n_heads, cfg.d_ff, res_scale=res_scale, dropout=cfg.dropout,
+                qk_norm=cfg.qk_norm, use_internal_norms=not use_unshared_norms,
+            )
             for _ in range(num_unique_enc)
         ])
+        self.encoder_norms: Optional[nn.ModuleList] = (
+            nn.ModuleList([
+                nn.ModuleList([RMSNorm(cfg.d_model), RMSNorm(cfg.d_model)])
+                for _ in range(cfg.enc_layers)
+            ])
+            if use_unshared_norms
+            else None
+        )
         self.enc_norm = RMSNorm(cfg.d_model)
 
         # Switchable Decoder
@@ -504,6 +527,29 @@ class DeepThinNMT(nn.Module):
             for module in self.modules():
                 if isinstance(module, MultiHeadAttention):
                     module.addr_scale = nn.Parameter(torch.ones(module.n_heads))
+
+        if cfg.depth_scaled_init:
+            with torch.no_grad():
+                enc_out_scale = (2.0 * cfg.enc_layers) ** -0.5
+                for layer in self.encoder_layers:
+                    layer.attn.o_proj.weight.mul_(enc_out_scale)
+                    layer.ffn.w_down.weight.mul_(enc_out_scale)
+                if cfg.decoder_type == "ssru":
+                    dec_out_scale = (3.0 * cfg.dec_layers) ** -0.5
+                    for layer in self.decoder_layers:
+                        layer.ssru.proj.weight.mul_(dec_out_scale)
+                        layer.cross_attn.o_proj.weight.mul_(dec_out_scale)
+                        layer.ffn.w_down.weight.mul_(dec_out_scale)
+                elif cfg.decoder_type in ("ctc", "ctc_refine"):
+                    ctc_out_scale = (2.0 * cfg.dec_layers) ** -0.5
+                    for layer in self.ctc_layers:
+                        layer.attn.o_proj.weight.mul_(ctc_out_scale)
+                        layer.ffn.w_down.weight.mul_(ctc_out_scale)
+                    if cfg.decoder_type == "ctc_refine":
+                        refine_out_scale = (2.0 * cfg.ctc_refine_layers) ** -0.5
+                        for layer in self.refine_layers:
+                            layer.attn.o_proj.weight.mul_(refine_out_scale)
+                            layer.ffn.w_down.weight.mul_(refine_out_scale)
 
         # RoPE cache sized for upsampled sequences
         rope_len = cfg.max_len * max(1, cfg.ctc_upsample)
@@ -552,7 +598,11 @@ class DeepThinNMT(nn.Module):
             x = x.masked_fill(padding, 0)
         for i in range(self.cfg.enc_layers):
             layer = self.encoder_layers[i // 2 if self.cfg.share_enc_layers else i]
-            x = layer(x, src_mask=src_mask, rope=rope)
+            if self.encoder_norms is not None:
+                n1, n2 = self.encoder_norms[i]
+                x = layer(x, src_mask=src_mask, rope=rope, norm1=n1, norm2=n2)
+            else:
+                x = layer(x, src_mask=src_mask, rope=rope)
             if padding is not None:
                 x = x.masked_fill(padding, 0)
         return self.enc_norm(x)
@@ -849,11 +899,37 @@ def count_unique_parameters(model: nn.Module) -> int:
     return sum({id(p): p.numel() for p in model.parameters()}.values())
 
 
+def count_component_parameters(model: DeepThinNMT) -> Dict[str, int]:
+    """Count unique parameters split into embed, encoder, and decoder components."""
+    embed_seen = {id(p): p.numel() for p in model.embed.parameters()}
+    enc_seen: Dict[int, int] = {}
+    for module in (model.encoder_layers, model.encoder_norms, model.enc_norm):
+        if module is None:
+            continue
+        for p in module.parameters():
+            pid = id(p)
+            if pid not in embed_seen:
+                enc_seen[pid] = p.numel()
+    dec_seen: Dict[int, int] = {}
+    for p in model.parameters():
+        pid = id(p)
+        if pid not in embed_seen and pid not in enc_seen:
+            dec_seen[pid] = p.numel()
+    return {
+        "embed_params": sum(embed_seen.values()),
+        "enc_params": sum(enc_seen.values()),
+        "dec_params": sum(dec_seen.values()),
+    }
+
+
 def estimate_model_size(model: nn.Module) -> Dict[str, float]:
     n_params = count_unique_parameters(model)
-    return {
+    info: Dict[str, float] = {
         "unique_params": n_params,
         "fp32_mb": n_params * 4.0 / (1024 ** 2),
         "fp16_mb": n_params * 2.0 / (1024 ** 2),
         "int8_mb": n_params * 1.0 / (1024 ** 2),
     }
+    if isinstance(model, DeepThinNMT):
+        info.update(count_component_parameters(model))
+    return info

@@ -489,6 +489,25 @@ def get_refine_loss_weight(
     return target_weight * min(1.0, (step + 1) / float(warmup_steps))
 
 
+def compute_z_loss(
+    logits: torch.Tensor,
+    target_mask: Optional[torch.Tensor] = None,
+    src_lens: Optional[torch.Tensor] = None,
+    tgt_lens: Optional[torch.Tensor] = None,
+    ctc_upsample: int = 1,
+) -> torch.Tensor:
+    """Compute token-weighted auxiliary logit Z-loss logsumexp(logits)^2 in FP32."""
+    lse = torch.logsumexp(logits.float(), dim=-1)
+    if target_mask is not None:
+        return (lse.square() * target_mask).sum() / target_mask.sum().clamp_min(1)
+    assert src_lens is not None and tgt_lens is not None
+    in_lens = (src_lens * ctc_upsample).to(logits.device)
+    lengths = tgt_lens.to(logits.device)
+    frame_mask = torch.arange(logits.size(1), device=logits.device).unsqueeze(0) < in_lens.unsqueeze(1)
+    per_pair = (lse.square() * frame_mask).sum(1) / in_lens.clamp_min(1)
+    return (per_pair * lengths).sum() / lengths.sum().clamp_min(1)
+
+
 def compute_batch_loss(
     model: DeepThinNMT,
     batch,
@@ -499,6 +518,7 @@ def compute_batch_loss(
     amp_enabled: bool,
     amp_dtype: torch.dtype,
     log_stats: bool = False,
+    z_loss_weight: float = 0.0,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     src, src_mask, tgt_in, tgt_out, tgt_raw, src_lens, tgt_lens = batch
     src = src.to(device, non_blocking=True)
@@ -517,11 +537,21 @@ def compute_batch_loss(
                 ignore_index=model.cfg.pad_id,
                 label_smoothing=label_smoothing,
             )
+            if z_loss_weight > 0.0:
+                z_loss = compute_z_loss(logits, target_mask=tgt_out.ne(model.cfg.pad_id))
+                loss = loss + z_loss_weight * z_loss
+                metrics["z_loss"] = float(z_loss.detach().item())
         elif model.cfg.decoder_type == "ctc":
             logits = model.forward_ctc(src, src_mask=src_mask)
             loss = compute_ctc_loss(
                 logits, tgt_raw, src_lens, tgt_lens, model.cfg.ctc_upsample, ctc_loss_fn, label_smoothing
             )
+            if z_loss_weight > 0.0:
+                z_loss = compute_z_loss(
+                    logits, src_lens=src_lens, tgt_lens=tgt_lens, ctc_upsample=model.cfg.ctc_upsample
+                )
+                loss = loss + z_loss_weight * z_loss
+                metrics["z_loss"] = float(z_loss.detach().item())
         elif model.cfg.decoder_type == "ctc_refine":
             logits1, logits2 = model.forward_ctc_refine(src, src_mask=src_mask)
             loss1 = compute_ctc_loss(
@@ -531,6 +561,16 @@ def compute_batch_loss(
                 logits2, tgt_raw, src_lens, tgt_lens, model.cfg.ctc_upsample, ctc_loss_fn, label_smoothing
             )
             loss = loss1 + refine_loss_weight * loss2
+            if z_loss_weight > 0.0:
+                z1 = compute_z_loss(
+                    logits1, src_lens=src_lens, tgt_lens=tgt_lens, ctc_upsample=model.cfg.ctc_upsample
+                )
+                z2 = compute_z_loss(
+                    logits2, src_lens=src_lens, tgt_lens=tgt_lens, ctc_upsample=model.cfg.ctc_upsample
+                )
+                z_loss = z1 + refine_loss_weight * z2
+                loss = loss + z_loss_weight * z_loss
+                metrics["z_loss"] = float(z_loss.detach().item())
             logits = logits2
             metrics["loss_step1"] = float(loss1.detach().item())
             metrics["loss_step2"] = float(loss2.detach().item())
@@ -569,7 +609,7 @@ def build_optimizer(model, args, resume_ckpt):
     for name, param in model.named_parameters():  # tied embedding appears exactly once
         if param is model.embed.weight:
             scale = args.embed_lr_scale
-        elif name.startswith(("encoder_layers.", "enc_norm.")):
+        elif name.startswith(("encoder_layers.", "encoder_norms.", "enc_norm.")):
             scale = args.encoder_lr_scale
         else:  # Includes cross-attention, CTC/refinement and output temperature.
             scale = args.decoder_lr_scale
@@ -625,6 +665,7 @@ def save_checkpoint(
     *,
     scaler=None,
     epoch_progress=None,
+    health_state=None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -643,6 +684,7 @@ def save_checkpoint(
         "cuda_rng_state": torch.cuda.get_rng_state() if model.embed.weight.is_cuda else None,
         "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
         "epoch_progress": epoch_progress,
+        "health_state": health_state,
     }
     tmp_path = path.with_suffix(".pt.tmp")
     torch.save(payload, tmp_path)
@@ -671,7 +713,8 @@ def evaluate_loader(
     total_tokens = 0
     for batch in loader:
         loss, _ = compute_batch_loss(
-            model, batch, device, ctc_loss_fn, label_smoothing, refine_loss_weight, amp_enabled, amp_dtype
+            model, batch, device, ctc_loss_fn, label_smoothing, refine_loss_weight,
+            amp_enabled, amp_dtype, z_loss_weight=0.0,
         )
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite validation loss: {loss.item()}")
@@ -760,6 +803,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Smoothly bound the RMS of each SSRU update")
     p.add_argument("--decoder_res_scale", action=argparse.BooleanOptionalAction, default=True,
                    help="Scale each SSRU decoder residual by 1/sqrt(3 * dec_layers)")
+    p.add_argument("--depth_scaled_init", action=argparse.BooleanOptionalAction, default=True,
+                   help="Apply depth-scaled output projection init for new models")
+    p.add_argument("--unshared_enc_norms", action=argparse.BooleanOptionalAction, default=True,
+                   help="Use per-logical-layer RMSNorm when --share_enc_layers is enabled")
     p.add_argument("--qat_per_token", action=argparse.BooleanOptionalAction, default=True,
                    help="Use an independent activation quantization grid per token")
     p.add_argument("--ctc_upsample", type=int, default=2)
@@ -792,6 +839,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min_lr_ratio", type=float, default=0.05)
     p.add_argument("--label_smoothing", type=float, default=0.05)
     p.add_argument(
+        "--z_loss_weight",
+        type=float,
+        default=0.0,
+        help="Optional auxiliary logit Z-loss weight (e.g. 1e-4) to bound logsumexp(logits)^2",
+    )
+    p.add_argument(
         "--refine_loss_weight",
         type=float,
         default=0.5,
@@ -819,6 +872,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--qat_weight_only",
         action="store_true",
         help="Disable dynamic quint8 activation fake-quantization in QATLinear (weight-only STE)",
+    )
+    p.add_argument(
+        "--qat_act_start_ratio",
+        type=float,
+        default=None,
+        help="Optional fraction of total steps to enable activation fake-quantization after weight-only QAT (requires --qat without --qat_weight_only)",
+    )
+    p.add_argument(
+        "--health_gate_min_step",
+        type=int,
+        default=0,
+        help="Enable early health stop-gate starting at this optimizer step (0 disables loss-spike check)",
+    )
+    p.add_argument(
+        "--health_gate_loss_mult",
+        type=float,
+        default=2.5,
+        help="Trigger health stop-gate if step loss exceeds best EMA step loss by this multiplier",
+    )
+    p.add_argument(
+        "--health_gate_max_loss",
+        type=float,
+        default=0.0,
+        help="Hard upper ceiling on step loss for health stop-gate (0 disables)",
+    )
+    p.add_argument(
+        "--health_gate_patience",
+        type=int,
+        default=5,
+        help="Consecutive unhealthy steps before triggering early health stop-gate",
     )
     p.add_argument("--bf16", action="store_true", help="Enable CPU BF16 autocast")
     p.add_argument("--no_amp", action="store_true", help="Disable AMP and force FP32")
@@ -871,16 +954,41 @@ def main() -> None:
                         setattr(args, key, saved[key])
             if args.lr_schedule == "wsd" and not args.max_steps:
                 args.max_steps = saved.get("max_steps", 0)
-            if saved.get("qat") and not resume_ckpt.get("qat_enabled"):
+            if saved.get("qat") and (
+                not resume_ckpt.get("qat_enabled")
+                or (
+                    saved.get("qat_act_start_ratio") is not None
+                    and not resume_ckpt.get("qat_quantize_activations", True)
+                )
+            ):
                 args.qat = True
                 args.qat_start_ratio = saved["qat_start_ratio"]
+                args.qat_act_start_ratio = saved.get("qat_act_start_ratio")
                 args.qat_weight_only = saved.get("qat_weight_only", False)
+            if args.qat_act_start_ratio is not None and not args.max_steps:
+                args.max_steps = saved.get("max_steps", 0)
 
     scales = (args.encoder_lr_scale, args.decoder_lr_scale, args.embed_lr_scale)
     if not all(math.isfinite(s) and s > 0 for s in scales):
         raise ValueError("LR scales must be positive and finite")
     if not 0 <= args.min_lr_ratio <= 1 or not 0 < args.wsd_decay_ratio <= 1:
         raise ValueError("Require min_lr_ratio in [0, 1] and wsd_decay_ratio in (0, 1]")
+    if not math.isfinite(args.z_loss_weight) or args.z_loss_weight < 0.0:
+        raise ValueError("--z_loss_weight must be finite and >= 0")
+    if args.qat_act_start_ratio is not None:
+        if not args.qat or args.qat_weight_only:
+            raise ValueError("--qat_act_start_ratio requires --qat without --qat_weight_only")
+        if not (0.0 <= args.qat_start_ratio <= args.qat_act_start_ratio <= 1.0):
+            raise ValueError("Require 0.0 <= qat_start_ratio <= qat_act_start_ratio <= 1.0")
+    if (
+        args.health_gate_min_step < 0
+        or args.health_gate_patience < 1
+        or not math.isfinite(args.health_gate_max_loss)
+        or args.health_gate_max_loss < 0.0
+        or not math.isfinite(args.health_gate_loss_mult)
+        or args.health_gate_loss_mult <= 0.0
+    ):
+        raise ValueError("Invalid --health_gate_* arguments")
 
     set_seed(args.seed)
     # 2. Build dataset & tokenizer
@@ -937,6 +1045,8 @@ def main() -> None:
             rms_tied_head=args.rms_tied_head,
             ssru_soft_bound=args.ssru_soft_bound,
             decoder_res_scale=args.decoder_res_scale,
+            depth_scaled_init=args.depth_scaled_init,
+            unshared_enc_norms=args.unshared_enc_norms,
             qat_per_token=args.qat_per_token,
             ctc_upsample=args.ctc_upsample,
             ctc_refine_layers=args.ctc_refine_layers,
@@ -954,11 +1064,18 @@ def main() -> None:
         model.load_state_dict(resume_ckpt["model_state_dict"], strict=True)
 
     size_info = estimate_model_size(model)
+    unique_total = max(1, int(size_info["unique_params"]))
+    n_emb = int(size_info.get("embed_params", 0))
+    n_enc = int(size_info.get("enc_params", 0))
+    n_dec = int(size_info.get("dec_params", 0))
     print(
-        f"[Model] decoder={cfg.decoder_type} | enc={cfg.enc_layers}L (share={cfg.share_enc_layers}) | "
+        f"[Model] decoder={cfg.decoder_type} | enc={cfg.enc_layers}L (share={cfg.share_enc_layers}, unshared_norms={cfg.unshared_enc_norms}) | "
         f"dec={cfg.dec_layers}L | d={cfg.d_model} | ff={cfg.d_ff} | vocab={cfg.vocab_size}\n"
         f"        Unique Params: {size_info['unique_params']:,} ({size_info['unique_params']/1e6:.2f}M) | "
-        f"FP32: {size_info['fp32_mb']:.2f} MB | Est. INT8: {size_info['int8_mb']:.2f} MB"
+        f"FP32: {size_info['fp32_mb']:.2f} MB | Est. INT8: {size_info['int8_mb']:.2f} MB\n"
+        f"        Breakdown: N_emb={n_emb:,} ({n_emb/unique_total*100:.1f}%) | "
+        f"N_enc={n_enc:,} ({n_enc/unique_total*100:.1f}%) | "
+        f"N_dec={n_dec:,} ({n_dec/unique_total*100:.1f}%)"
     )
 
     model.to(device)
@@ -999,7 +1116,8 @@ def main() -> None:
     print(f"[Train] schedule={args.lr_schedule}, lr_scales(enc/dec/embed)={scales}, "
           f"learnable_qk={cfg.learnable_qk and cfg.qk_norm}, rms_tied_head={cfg.rms_tied_head}, "
           f"ssru_soft_bound={cfg.ssru_soft_bound}, decoder_res_scale={cfg.decoder_res_scale}, "
-          f"qat_per_token={cfg.qat_per_token}")
+          f"depth_scaled_init={cfg.depth_scaled_init}, qat_per_token={cfg.qat_per_token}, "
+          f"z_loss={args.z_loss_weight:g}")
     if args.lr_schedule == "wsd":
         scheduler = get_wsd_schedule(optimizer, args.warmup_steps, total_steps, args.min_lr_ratio, args.wsd_decay_ratio)
     else:
@@ -1016,6 +1134,9 @@ def main() -> None:
     global_step = 0
     start_epoch = 1
     best_loss = float("inf")
+    health_ema_loss: Optional[float] = None
+    health_best_loss = float("inf")
+    unhealthy_steps = 0
     if resume_ckpt is not None:
         if ema is not None and resume_ckpt.get("ema_state_dict") is not None:
             ema.load_state_dict(resume_ckpt["ema_state_dict"], device=device)
@@ -1035,6 +1156,10 @@ def main() -> None:
             global_step = int(resume_ckpt.get("step", 0))
             progress = resume_ckpt.get("epoch_progress")
             start_epoch = int(resume_ckpt.get("epoch", 0)) + (0 if progress else 1)
+            health_state = resume_ckpt.get("health_state") or {}
+            health_ema_loss = health_state.get("ema_loss")
+            health_best_loss = float(health_state.get("best_loss", float("inf")))
+            unhealthy_steps = int(health_state.get("unhealthy_steps", 0))
             if scaler is not None and resume_ckpt.get("scaler_state_dict"):
                 scaler.load_state_dict(resume_ckpt["scaler_state_dict"])
             if "rng_state" in resume_ckpt:
@@ -1047,35 +1172,73 @@ def main() -> None:
                 args.epochs = start_epoch
             print(f"[Resume] Restored state: starting at epoch={start_epoch}, global_step={global_step}, best_loss={best_loss:.4f}, epochs={args.epochs}")
 
-    # Configure immediate or delayed QAT activation (preserving optimizer/EMA parameter identity)
+    # Configure immediate, delayed, or staged (Weight-only -> Weight+Activation) QAT
     qat_quantize_activations = not args.qat_weight_only
-    qat_mode_label = "Weight+Activation" if qat_quantize_activations else "Weight-only"
     qat_start_step = int(total_steps * max(0.0, min(1.0, args.qat_start_ratio))) if args.qat else None
+    qat_act_start_step = (
+        int(total_steps * args.qat_act_start_ratio)
+        if (args.qat and args.qat_act_start_ratio is not None)
+        else None
+    )
     if resume_ckpt is not None and resume_ckpt.get("qat_enabled", False):
-        if not args.qat_weight_only:
-            qat_quantize_activations = bool(resume_ckpt.get("qat_quantize_activations", True))
-            qat_mode_label = "Weight+Activation" if qat_quantize_activations else "Weight-only"
-        n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+        act_now = (
+            bool(resume_ckpt.get("qat_quantize_activations", True))
+            if not args.qat_weight_only
+            else False
+        )
+        if (
+            qat_act_start_step is not None
+            and not args.qat_weight_only
+            and global_step >= qat_act_start_step
+        ):
+            act_now = True
+        n_qat = model.enable_qat(True, quantize_activations=act_now)
         if ema is not None:
             ema.sync_keys(model)
+        label_now = "Weight+Activation" if act_now else "Weight-only"
         print(
-            f"[QAT] Restored {qat_mode_label} STE QAT on {n_qat} Linear layers "
+            f"[QAT] Restored {label_now} STE QAT on {n_qat} Linear layers "
             f"(step={global_step}, lr={scheduler.get_last_lr()[0]:.2e})."
         )
+        if not act_now and qat_act_start_step is not None and not args.qat_weight_only:
+            print(
+                f"[QAT] Scheduled activation fake-quantization at step "
+                f"{qat_act_start_step}/{total_steps} (qat_act_start_ratio={args.qat_act_start_ratio:.2f})."
+            )
     elif args.qat:
         assert qat_start_step is not None
         if qat_start_step == 0 or global_step >= qat_start_step:
-            n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
+            act_now = (
+                (qat_act_start_step is None or global_step >= qat_act_start_step)
+                and not args.qat_weight_only
+            )
+            n_qat = model.enable_qat(True, quantize_activations=act_now)
             if ema is not None:
                 ema.sync_keys(model)
+            label_now = "Weight+Activation" if act_now else "Weight-only"
             print(
-                f"[QAT] Activated {qat_mode_label} STE QAT on {n_qat} Linear layers "
+                f"[QAT] Activated {label_now} STE QAT on {n_qat} Linear layers "
                 f"(step={global_step}/{total_steps}, lr={scheduler.get_last_lr()[0]:.2e})."
             )
+            if not act_now and qat_act_start_step is not None and not args.qat_weight_only:
+                print(
+                    f"[QAT] Scheduled activation fake-quantization at step "
+                    f"{qat_act_start_step}/{total_steps} (qat_act_start_ratio={args.qat_act_start_ratio:.2f})."
+                )
         else:
+            mode_label = (
+                "Weight-only -> Weight+Activation"
+                if (qat_act_start_step is not None and qat_act_start_step > qat_start_step)
+                else ("Weight+Activation" if qat_quantize_activations else "Weight-only")
+            )
+            act_msg = (
+                f", act_step={qat_act_start_step}/{total_steps}"
+                if (qat_act_start_step is not None and qat_act_start_step > qat_start_step)
+                else ""
+            )
             print(
-                f"[QAT] Scheduled delayed {qat_mode_label} STE QAT at step "
-                f"{qat_start_step}/{total_steps} (qat_start_ratio={args.qat_start_ratio:.2f})."
+                f"[QAT] Scheduled delayed {mode_label} STE QAT at step "
+                f"{qat_start_step}/{total_steps} (qat_start_ratio={args.qat_start_ratio:.2f}{act_msg})."
             )
 
     if cfg.decoder_type == "ctc_refine":
@@ -1112,15 +1275,36 @@ def main() -> None:
         train_sampler.start_batch = consumed
         for window, counts in accumulation_windows(train_loader, cfg, args.grad_accum):
             consumed += len(window)
-            if args.qat and not model.qat_enabled and qat_start_step is not None and global_step >= qat_start_step:
-                n_qat = model.enable_qat(True, quantize_activations=qat_quantize_activations)
-                if ema is not None:
-                    ema.sync_keys(model)
-                lr_now = scheduler.get_last_lr()[0]
-                print(
-                    f"[QAT] Activated {qat_mode_label} STE QAT at step {global_step}/{total_steps} "
-                    f"(lr={lr_now:.2e}) on {n_qat} Linear layers."
-                )
+            if args.qat and qat_start_step is not None:
+                if not model.qat_enabled and global_step >= qat_start_step:
+                    act_now = (
+                        (qat_act_start_step is None or global_step >= qat_act_start_step)
+                        and not args.qat_weight_only
+                    )
+                    n_qat = model.enable_qat(True, quantize_activations=act_now)
+                    if ema is not None:
+                        ema.sync_keys(model)
+                    lr_now = scheduler.get_last_lr()[0]
+                    label_now = "Weight+Activation" if act_now else "Weight-only"
+                    print(
+                        f"[QAT] Activated {label_now} STE QAT at step {global_step}/{total_steps} "
+                        f"(lr={lr_now:.2e}) on {n_qat} Linear layers."
+                    )
+                elif (
+                    model.qat_enabled
+                    and not model.qat_quantize_activations
+                    and qat_act_start_step is not None
+                    and not args.qat_weight_only
+                    and global_step >= qat_act_start_step
+                ):
+                    n_qat = model.enable_qat(True, quantize_activations=True)
+                    if ema is not None:
+                        ema.sync_keys(model)
+                    lr_now = scheduler.get_last_lr()[0]
+                    print(
+                        f"[QAT] Enabled activation fake-quantization (Weight-only -> Weight+Activation) "
+                        f"at step {global_step}/{total_steps} (lr={lr_now:.2e}) on {n_qat} Linear layers."
+                    )
 
             cur_refine_weight = (
                 get_refine_loss_weight(
@@ -1136,7 +1320,7 @@ def main() -> None:
             for batch, count in zip(window, counts):
                 loss, batch_metrics = compute_batch_loss(
                     model, batch, device, ctc_loss_fn, args.label_smoothing, cur_refine_weight,
-                    amp_enabled, amp_dtype, log_stats=log_step,
+                    amp_enabled, amp_dtype, log_stats=log_step, z_loss_weight=args.z_loss_weight,
                 )
                 if not math.isfinite(batch_metrics["loss"]):
                     record_failure(save_dir, epoch, global_step, window, batch_metrics, "Non-finite loss")
@@ -1188,10 +1372,40 @@ def main() -> None:
             for key in epoch_sums:
                 epoch_sums[key] += metrics.get(key, 0.0) * step_tokens
 
+            step_loss = metrics["loss"]
+            health_ema_loss = step_loss if health_ema_loss is None else 0.9 * health_ema_loss + 0.1 * step_loss
+            health_best_loss = min(health_best_loss, health_ema_loss)
+            if (args.health_gate_min_step > 0 and global_step >= args.health_gate_min_step) or args.health_gate_max_loss > 0:
+                spike = (
+                    args.health_gate_min_step > 0
+                    and global_step >= args.health_gate_min_step
+                    and step_loss > health_best_loss * args.health_gate_loss_mult
+                )
+                over_ceiling = (
+                    args.health_gate_max_loss > 0
+                    and global_step >= args.health_gate_min_step
+                    and step_loss > args.health_gate_max_loss
+                )
+                if spike or over_ceiling:
+                    unhealthy_steps += 1
+                else:
+                    unhealthy_steps = 0
+                if unhealthy_steps >= args.health_gate_patience:
+                    metrics["health_ema_loss"] = health_ema_loss
+                    metrics["health_best_loss"] = health_best_loss
+                    metrics["unhealthy_steps"] = unhealthy_steps
+                    record_failure(save_dir, epoch, global_step, window, metrics, "Early health stop-gate triggered")
+                    raise RuntimeError(
+                        f"Early health stop-gate triggered at epoch={epoch}, step={global_step} "
+                        f"(loss={step_loss:.4f}, best_ema={health_best_loss:.4f}, unhealthy={unhealthy_steps})"
+                    )
+
             if log_step:
                 extra = ""
                 if "loss_step1" in metrics:
                     extra = f" | l1: {metrics['loss_step1']:.4f} | l2: {metrics['loss_step2']:.4f} | w_ref: {cur_refine_weight:.2f}"
+                if "z_loss" in metrics:
+                    extra += f" | z: {metrics['z_loss']:.3g}"
                 groups = " ".join(f"{name}={value:.3g}" for name, value in metrics["gradients"].items())
                 print(
                     f"    step {global_step:05d} | lr: {lr_now:.2e} | loss: {metrics['loss']:.4f}{extra} | "
@@ -1204,6 +1418,7 @@ def main() -> None:
                     save_dir / f"step_{global_step:06d}.pt",
                     model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler,
                     epoch_progress={"batches": consumed, "tokens": epoch_tokens, "sums": epoch_sums},
+                    health_state={"ema_loss": health_ema_loss, "best_loss": health_best_loss, "unhealthy_steps": unhealthy_steps},
                 )
 
             if args.max_steps > 0 and global_step >= args.max_steps:
@@ -1241,17 +1456,20 @@ def main() -> None:
         )
 
         if save_dir is not None:
+            hs = {"ema_loss": health_ema_loss, "best_loss": health_best_loss, "unhealthy_steps": unhealthy_steps}
             if eval_metric < best_loss:
                 best_loss = eval_metric
                 if ema is not None:
                     ema.apply_shadow(model)
                 save_checkpoint(
-                    save_dir / "best.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler
+                    save_dir / "best.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args,
+                    scaler=scaler, health_state=hs,
                 )
                 if ema is not None:
                     ema.restore(model)
             save_checkpoint(
-                save_dir / "latest.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args, scaler=scaler
+                save_dir / "latest.pt", model, optimizer, scheduler, ema, global_step, epoch, best_loss, args,
+                scaler=scaler, health_state=hs,
             )
 
     if args.mode == "smoke":

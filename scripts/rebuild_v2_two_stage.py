@@ -16,6 +16,19 @@ DATA = os.path.join(ROOT, 'data')
 SRC = os.path.join(DATA, 'sources')
 
 CTRL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+EDIT_PREFIX_RE = re.compile(r'^(?:将|把|请将|请把|应将|建议将|改为|替换为|修改为|修正为)')
+EDIT_VERB_RE = re.compile(r'(?:改为|替换为|修改为|修正为|删去)')
+EN_REVISE_PREFIX_RE = re.compile(r'^(?:revise\s+to\s+read|amend|replace)\b', re.IGNORECASE)
+
+
+def is_edit_instruction_leak(en: str, zh: str) -> bool:
+    """Detect leaked LLM edit-instruction targets without dropping genuine revisions."""
+    return bool(
+        EDIT_PREFIX_RE.search(zh)
+        and EDIT_VERB_RE.search(zh)
+        and len(zh) < 0.25 * len(en)
+        and not EN_REVISE_PREFIX_RE.search(en.strip())
+    )
 
 
 def norm_key(s: str) -> str:
@@ -59,7 +72,7 @@ def load_eval_blacklist() -> set:
 
 
 def filter_leak(rows: list, bl: set) -> list:
-    return [(en, zh) for en, zh in rows if norm_key(en) not in bl]
+    return [(en, zh) for en, zh in rows if norm_key(en) not in bl and not is_edit_instruction_leak(en, zh)]
 
 
 def sample_n(rows: list, n: int, rng: random.Random) -> list:

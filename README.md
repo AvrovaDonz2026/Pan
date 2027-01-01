@@ -343,7 +343,8 @@ colab run --gpu T4 train.py -- \
 #### 训练稳定性与批次大小
 
 - 新训练默认峰值学习率为 `5e-4`，预热占总步数的 5%，可用 `--warmup_steps` 覆盖。AdamW 使用 `betas=(0.9, 0.95)`，共享词表、偏置和归一化参数不做权重衰减。继续旧训练会恢复原优化器。切换阶段时用 `--reset_scheduler` 重建优化器和学习率计划。
-- 新模型默认开启 `--ssru_soft_bound`、`--decoder_res_scale`、`--rms_tied_head` 和 `--learnable_qk`（需要 QK 归一化）。启用激活 QAT 时，`--qat_per_token` 默认按 token 量化。各开关可分别用 `--no-ssru_soft_bound`、`--no-decoder_res_scale`、`--no-rms_tied_head`、`--no-learnable_qk`、`--no-qat_per_token` 关闭。加载检查点时以其中的模型配置为准，旧模型不会自动改变计算方式，`--reset_scheduler` 也不改变架构。
+- 新模型默认开启 `--ssru_soft_bound`、`--decoder_res_scale`、`--rms_tied_head`、`--learnable_qk`（需要 QK 归一化）和 `--depth_scaled_init`（按分支深度缩放残差输出投影初始化）；配合 `--share_enc_layers` 时默认开启 `--unshared_enc_norms`，为每个逻辑层保留独立的 `RMSNorm` 且不增加无用参数。启用激活 QAT 时，`--qat_per_token` 默认按 token 量化。各开关可分别用 `--no-*` 关闭。加载检查点时以其中的模型配置为准，旧模型不会自动改变计算方式，`--reset_scheduler` 也不改变架构。
+- `--qat_act_start_ratio` 可选（需配合 `--qat` 且不传 `--qat_weight_only`），用于分阶段从 weight-only QAT 平滑过渡到 weight+activation QAT；`--z_loss_weight`（默认 `0.0`）提供可选的 FP32 logit Z-loss 正则；`--health_gate_min_step`、`--health_gate_loss_mult`、`--health_gate_max_loss`、`--health_gate_patience` 提供可选的早停健康闸门，默认关闭。
 - `--encoder_lr_scale`、`--decoder_lr_scale`、`--embed_lr_scale` 分别乘以 `--lr`，默认均为 `1`。交叉注意力和输出温度归解码器，绑定词表只归 embedding。日志中的 `lr` 是编码器学习率。`--lr_schedule cosine` 为默认计划；`--lr_schedule wsd` 在预热后保持峰值，最后 `--wsd_decay_ratio` 比例的步数（默认 `0.2`，不挤占预热）按余弦衰减至 `--min_lr_ratio`。续训恢复原曲线参数和倍率，切换计划要用 `--reset_scheduler`。
 - 两个 4080 两阶段脚本使用 `--lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5`，延迟 QAT 的阶段在 90% 处开启，低学习率精修阶段从第一步开启。直接运行 `train.py --qat` 仍默认在 85% 处开启。
 - 中断恢复优先用 `step_*.pt`（保留轮内位置）或 `latest.pt`，保持语料、分词器、训练预算和精度一致。新检查点保存 PyTorch 随机状态和 FP16 缩放状态；旧检查点仍从下一轮开始。使用 EMA 时 `best.pt` 保存的是评估权重，适合评测或切换阶段。

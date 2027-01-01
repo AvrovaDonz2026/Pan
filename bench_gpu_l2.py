@@ -173,7 +173,11 @@ def analyze_model_params(
 
     total_params = count_unique_parameters(model)
     embed_params = _module_unique_params(model.embed)
-    enc_params = _module_unique_params(model.encoder_layers) + _module_unique_params(model.enc_norm)
+    enc_params = (
+        _module_unique_params(model.encoder_layers)
+        + _module_unique_params(model.enc_norm)
+        + (_module_unique_params(model.encoder_norms) if model.encoder_norms is not None else 0)
+    )
 
     if decoder_type == "ssru":
         dec_params = _module_unique_params(model.decoder_layers) + _module_unique_params(model.dec_norm)

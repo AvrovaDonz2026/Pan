@@ -11,15 +11,18 @@ from unittest.mock import patch
 import torch
 
 import train
-from model import (DeepThinNMT, NMTConfig, SSRU, apply_rope, fake_quant_activation_quint8,
-                   precompute_rope_cache)
+from model import (DeepThinNMT, NMTConfig, SSRU, apply_rope, count_component_parameters,
+                   estimate_model_size, fake_quant_activation_quint8, precompute_rope_cache)
+from scripts import rebuild_v2_two_stage
 
 
 def tiny_model(decoder="ssru", **kwargs):
-    return DeepThinNMT(NMTConfig(
+    config = dict(
         vocab_size=32, d_model=64, d_ff=128, n_heads=2, enc_layers=2,
-        decoder_type=decoder, dropout=0.0, qk_norm=True, **kwargs,
-    ))
+        decoder_type=decoder, dropout=0.0, qk_norm=True,
+    )
+    config.update(kwargs)
+    return DeepThinNMT(NMTConfig(**config))
 
 
 class TrainingStability(unittest.TestCase):
@@ -296,6 +299,208 @@ class TrainingStability(unittest.TestCase):
             self.assertEqual((failure["epoch"], failure["step"]), (3, 0))
             self.assertFalse((Path(tmp) / "latest.pt").exists())
             self.assertFalse((Path(tmp) / "best.pt").exists())
+
+    def test_depth_scaled_init_and_legacy_compat(self):
+        legacy_cfg = NMTConfig.from_dict(dict(vocab_size=32, d_model=64, d_ff=128, n_heads=2, enc_layers=4))
+        self.assertFalse(legacy_cfg.depth_scaled_init)
+        self.assertFalse(legacy_cfg.unshared_enc_norms)
+
+        torch.manual_seed(7)
+        unscaled = tiny_model(enc_layers=4, dec_layers=2, depth_scaled_init=False)
+        torch.manual_seed(7)
+        scaled = tiny_model(enc_layers=4, dec_layers=2, depth_scaled_init=True)
+
+        enc_scale = (2.0 * 4) ** -0.5
+        dec_scale = (3.0 * 2) ** -0.5
+        torch.testing.assert_close(
+            scaled.encoder_layers[0].attn.o_proj.weight,
+            unscaled.encoder_layers[0].attn.o_proj.weight * enc_scale,
+        )
+        torch.testing.assert_close(
+            scaled.encoder_layers[0].ffn.w_down.weight,
+            unscaled.encoder_layers[0].ffn.w_down.weight * enc_scale,
+        )
+        torch.testing.assert_close(
+            scaled.decoder_layers[0].ssru.proj.weight,
+            unscaled.decoder_layers[0].ssru.proj.weight * dec_scale,
+        )
+        torch.testing.assert_close(
+            scaled.decoder_layers[0].cross_attn.o_proj.weight,
+            unscaled.decoder_layers[0].cross_attn.o_proj.weight * dec_scale,
+        )
+        torch.testing.assert_close(
+            scaled.decoder_layers[0].ffn.w_down.weight,
+            unscaled.decoder_layers[0].ffn.w_down.weight * dec_scale,
+        )
+        torch.testing.assert_close(
+            scaled.decoder_layers[0].ssru.proj.bias[64:],
+            torch.ones(64),
+        )
+
+    def test_shared_encoder_unshared_norms_and_legacy_compat(self):
+        model = tiny_model(enc_layers=4, share_enc_layers=True, unshared_enc_norms=True)
+        self.assertEqual(len(model.encoder_layers), 2)
+        self.assertIsNotNone(model.encoder_norms)
+        self.assertEqual(len(model.encoder_norms), 4)
+        for layer in model.encoder_layers:
+            self.assertIsNone(layer.norm1)
+            self.assertIsNone(layer.norm2)
+
+        args = train.build_arg_parser().parse_args(
+            ["--lr", "0.01", "--encoder_lr_scale", "0.8", "--decoder_lr_scale", "0.5"]
+        )
+        opt = train.build_optimizer(model, args, None)
+        groups = {id(p): g for g in opt.param_groups for p in g["params"]}
+        for pair in model.encoder_norms:
+            for norm in pair:
+                self.assertEqual(groups[id(norm.weight)]["weight_decay"], 0.0)
+                self.assertAlmostEqual(groups[id(norm.weight)]["lr"], 0.008)
+
+        src = torch.tensor([[4, 5, 6, 0], [4, 5, 6, 7]])
+        tgt = torch.tensor([[1, 7], [1, 8]])
+        loss = model(src, tgt).square().mean()
+        loss.backward()
+        for pair in model.encoder_norms:
+            for norm in pair:
+                self.assertIsNotNone(norm.weight.grad)
+                self.assertTrue(torch.isfinite(norm.weight.grad).all())
+                self.assertGreater(norm.weight.grad.abs().sum().item(), 0.0)
+
+        legacy_shared = tiny_model(enc_layers=4, share_enc_layers=True, unshared_enc_norms=False)
+        self.assertIsNone(legacy_shared.encoder_norms)
+        state = legacy_shared.state_dict()
+        reloaded = DeepThinNMT(NMTConfig.from_dict(legacy_shared.cfg.to_dict()))
+        reloaded.load_state_dict(state, strict=True)
+
+    def test_component_parameter_accounting(self):
+        for decoder in ("ssru", "ctc", "ctc_refine"):
+            for share in (False, True):
+                with self.subTest(decoder=decoder, share=share):
+                    model = tiny_model(decoder, enc_layers=4, share_enc_layers=share)
+                    parts = count_component_parameters(model)
+                    size_info = estimate_model_size(model)
+                    self.assertEqual(
+                        parts["embed_params"] + parts["enc_params"] + parts["dec_params"],
+                        size_info["unique_params"],
+                    )
+                    self.assertEqual(size_info["embed_params"], parts["embed_params"])
+                    self.assertEqual(size_info["enc_params"], parts["enc_params"])
+                    self.assertEqual(size_info["dec_params"], parts["dec_params"])
+
+    def test_staged_qat_weight_only_to_wa_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = ["train.py", "--smoke_samples", "16", "--ema", "--log_every", "0"]
+
+            def run(folder, extra):
+                argv = common + ["--save_dir", str(root / folder)] + extra
+                with patch.object(sys, "argv", argv), patch("torch.cuda.is_available", return_value=False), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    train.main()
+                return root / folder
+
+            full_dir = run(
+                "full",
+                [
+                    "--d_model", "64", "--d_ff", "128", "--n_heads", "2", "--enc_layers", "1",
+                    "--batch_size", "4", "--max_steps", "4", "--save_every", "2",
+                    "--qat", "--qat_start_ratio", "0.25", "--qat_act_start_ratio", "0.75",
+                ],
+            )
+            mid_ckpt = torch.load(full_dir / "step_000002.pt", weights_only=True)
+            self.assertTrue(mid_ckpt["qat_enabled"])
+            self.assertFalse(mid_ckpt["qat_quantize_activations"])
+
+            full_end = torch.load(full_dir / "latest.pt", weights_only=True)
+            self.assertTrue(full_end["qat_enabled"])
+            self.assertTrue(full_end["qat_quantize_activations"])
+
+            resumed_dir = run("resumed", ["--resume", str(full_dir / "step_000002.pt")])
+            resumed_end = torch.load(resumed_dir / "latest.pt", weights_only=True)
+            self.assertTrue(resumed_end["qat_enabled"])
+            self.assertTrue(resumed_end["qat_quantize_activations"])
+            self.assertEqual(full_end["scheduler_state_dict"], resumed_end["scheduler_state_dict"])
+            torch.testing.assert_close(full_end["model_state_dict"], resumed_end["model_state_dict"], rtol=0, atol=0)
+            torch.testing.assert_close(
+                full_end["ema_state_dict"]["shadow"], resumed_end["ema_state_dict"]["shadow"], rtol=0, atol=0
+            )
+
+    def test_z_loss_accumulation_parity(self):
+        pairs = [([4, 5, 6], [7]), ([7, 8, 9, 10], [9, 9, 10]), ([8, 9], [8, 7])]
+        for decoder in ("ssru", "ctc", "ctc_refine"):
+            with self.subTest(decoder=decoder):
+                model = tiny_model(decoder)
+                ctc_fn = torch.nn.CTCLoss(reduction="none")
+
+                def loss_fn(batch, z_w):
+                    return train.compute_batch_loss(
+                        model, batch, torch.device("cpu"), ctc_fn,
+                        0.1, 0.5, False, torch.float32, z_loss_weight=z_w,
+                    )
+
+                full = train.collate_nmt(pairs)
+                base_loss, base_metrics = loss_fn(full, 0.0)
+                total_loss, z_metrics = loss_fn(full, 1e-3)
+                self.assertIn("z_loss", z_metrics)
+                self.assertGreater(z_metrics["z_loss"], 0.0)
+                self.assertGreater(z_metrics["loss"], base_metrics["loss"])
+
+                total_loss.backward()
+                expected = model.embed.weight.grad.clone()
+                model.zero_grad()
+
+                batches = [train.collate_nmt([pair]) for pair in pairs]
+                window, counts = next(train.accumulation_windows(batches, model.cfg, 4))
+                for batch, count in zip(window, counts):
+                    (loss_fn(batch, 1e-3)[0] * (count / sum(counts))).backward()
+                torch.testing.assert_close(model.embed.weight.grad, expected, atol=1e-5, rtol=1e-4)
+
+                # Validation loss remains pure NLL/CE/CTC regardless of z-loss
+                eval_loss = train.evaluate_loader(
+                    model, [full], torch.device("cpu"), ctc_fn, 0.1, 0.5, False, torch.float32
+                )
+                self.assertAlmostEqual(eval_loss, float(base_loss.detach().item()), places=5)
+
+    def test_early_health_stop_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [
+                "train.py", "--smoke_samples", "16", "--batch_size", "4",
+                "--d_model", "64", "--n_heads", "2", "--d_ff", "128", "--enc_layers", "1",
+                "--max_steps", "4", "--save_dir", tmp,
+                "--health_gate_min_step", "1", "--health_gate_max_loss", "0.01",
+                "--health_gate_patience", "2",
+            ]
+            with patch.object(sys, "argv", argv), patch("torch.cuda.is_available", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "Early health stop-gate triggered"):
+                    train.main()
+            failure = torch.load(Path(tmp) / "failure_forensics.pt", weights_only=True)
+            self.assertEqual(failure["reason"], "Early health stop-gate triggered")
+            self.assertEqual(failure["step"], 2)
+            self.assertFalse((Path(tmp) / "latest.pt").exists())
+            self.assertFalse((Path(tmp) / "best.pt").exists())
+
+    def test_edit_instruction_leak_filter(self):
+        long_en = "The trusts provided in pertinent part: " + "x" * 200
+        self.assertTrue(rebuild_v2_two_stage.is_edit_instruction_leak(long_en, "将 '行使' 替换为 '行使'。"))
+        self.assertTrue(rebuild_v2_two_stage.is_edit_instruction_leak(long_en, "改为“1亿美元”。"))
+        self.assertFalse(
+            rebuild_v2_two_stage.is_edit_instruction_leak(
+                "Revise to read: A material is accumulated speculatively if it is stored before recycling.",
+                "修改为：如果某种材料在回收利用前被积存，则视为“投机性积存”。",
+            )
+        )
+        self.assertFalse(
+            rebuild_v2_two_stage.is_edit_instruction_leak(
+                "Replace the old token with a new token.",
+                "将旧令牌替换为新令牌。",
+            )
+        )
+        filtered = rebuild_v2_two_stage.filter_leak(
+            [(long_en, "将 '行使' 替换为 '行使'。"), ("Hello world.", "你好，世界。")],
+            set(),
+        )
+        self.assertEqual(filtered, [("Hello world.", "你好，世界。")])
 
 
 if __name__ == "__main__":
