@@ -1,10 +1,36 @@
 # Pan
 
-[代码与训练脚本](https://github.com/AvrovaDonz2026/pan) · [mix-v1 权重与分词器](https://huggingface.co/AvrovaDonz/Pan) · [Pan-Pretrain 英中语料](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain)
+[代码与训练脚本](https://github.com/AvrovaDonz2026/pan) · [模型卡与权重](https://huggingface.co/AvrovaDonz/Pan) · [Pan-Pretrain 英中语料](https://huggingface.co/datasets/AvrovaDonz/Pan-Pretrain)
 
 Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深瘦编码器和单层 SSRU 解码器，目标是在 4 核 CPU、单请求、`batch=1` 下达到每秒 1,000 个以上的输出 token，INT8 权重控制在 10–20 MB。
 
-**使用已发布模型**时，按[模型卡](https://huggingface.co/AvrovaDonz/Pan)下载 `mix-v1` 的 FP32 EMA 权重和配套文件即可，无需训练语料。该基线在 FLORES-200 dev 的 997 句上取得 BLEU 18.02、chrF++ 13.07。只需代码时，可运行 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/Pan.git` 跳过大文件下载。
+**下载模型**：[v7-12l-20k](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l-20k) 使用 20,000 对口语增补，在 Pan UI 和 FLORES-200 dev 上得分更高；[v7-12l](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l) 在复杂长句和 FLORES-200 devtest 上的 BLEU 更高。两版各有 1,436 万参数，词表均为 12,288，但词元编号不同。**权重、SentencePiece 和 Shortlist 必须取自同一版本目录**，无需下载训练语料。
+
+历史基线 `mix-v1` 在 FLORES-200 dev 的 997 句上取得 BLEU 18.02、chrF++ 13.07。只需代码时，可运行 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/Pan.git` 跳过大文件下载。
+
+## 英译中质量基准：两代 12 层模型
+
+**独立口语测试没有明确胜者。** 新版在 BMELD 上的 COMET 高 0.11 分，按对话做 10,000 次配对重采样，差值的 95% 置信区间为 [−0.44, +0.66]。其余四组 COMET 差值的置信区间也都包含零。
+
+每格按 **`v7-12l` → `v7-12l-20k`** 排列，加粗较高的显示值；相同显示值不加粗，`—` 表示未测。
+
+| 数据集 | 句段数 | BLEU | chrF++ | COMET × 100 |
+|---|---:|---:|---:|---:|
+| [BMELD 对话](https://github.com/XL2248/CPCC) | 1,370 | 10.20 → **10.40** | 8.51 → **8.72** | 66.98 → **67.09** |
+| FLORES-200 devtest | 1,012 | **19.64** → 19.22 | **13.94** → 13.77 | **64.17** → 64.05 |
+| [WMT24++](https://huggingface.co/datasets/google/wmt24pp) | 960 | 13.24 → **13.38** | 12.57 → **12.88** | 54.10 → **54.17** |
+| [WMT25](https://github.com/wmt-conference/wmt25-general-mt) | 794 | 9.42 → 9.42 | 8.81 → **8.82** | 52.64 → **52.84** |
+| FLORES-200 dev | 997 | 19.47 → **19.87** | 13.86 → **14.29** | — |
+| Pan 聊天（内部验证） | 400 | 19.03 → **19.57** | **14.34** → 13.77 | 67.09 → **67.20** |
+| Pan UI | 493 | 84.74 → **85.64** | 84.95 → **85.92** | — |
+| Pan 实体 | 500 | 30.30 → **30.54** | 42.83 → **43.02** | — |
+| Pan 复杂长句 | 495 | **27.75** → 27.01 | **25.87** → 25.82 | — |
+
+- **权重与解码**：两版均用 12 层编码器和单层 SSRU，取第二阶段第 24,000 步的[已发布 FP32 EMA](https://huggingface.co/AvrovaDonz/Pan/commit/cc0ffba6fc8d53066f92f517d83cbccf9077d04c)，不启用假量化。使用各自的 Shortlist 单句贪心解码，输入和生成上限均为 192 个词元。BLEU（`tok:zh`）和 chrF++ 使用 SacreBLEU 2.6.0；[COMET](https://huggingface.co/Unbabel/wmt22-comet-da) 按句段取均值后乘 100。
+- **口语与项目切片**：BMELD 按原作者的英译中方向筛选，从 1,466 句中排除与任一版训练集或验证集归一化英文重合的 96 句，保留 237 段对话。Pan 聊天来自验证集，不计入独立测试；UI、实体和复杂长句是项目内部专项测试。
+- **WMT**：WMT24++ 排除标记的低质量源文。WMT25 将 87 篇文档按原文与人译的非空换行对齐，超长段切分翻译后拼回计分，并非官方人工排名。两套评测分别保留了 6 和 2 条与训练集归一化英文相同的样本。
+
+## 第二阶段训练数据配比实验
 
 **准备第二阶段训练数据**时，见[配比与复现指南](docs/STAGE2_MIXES.md)。主组只用原有语料，扩容组纳入全部 172,208 对新合成句，等长组用于比较相同句长和训练预算下的表现。这次重配直接使用已有英中句对，全程未调用教师模型或执行蒸馏。
 
@@ -14,7 +40,7 @@ Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深瘦编码器�
 | 扩容组 `expanded` | 452,208 | 172,208 | 38.08% | 28.69% |
 | 等长组 `synthetic30` | 400,000 | 120,000 | 30.00% | 22.98% |
 
-三组均通过全量加载和两步 CPU 训练验证。正式训练及翻译质量评测尚未完成，已发布的 `mix-v1` 权重保持不变。
+这三组配比均通过全量加载和两步 CPU 训练验证，尚未完成三组间的正式训练与翻译质量对比。上方的 12 层模型基准不属于这项配比实验。
 
 ## 工程目标与生产规格（`v2.1` vs `v3`）
 
