@@ -20,8 +20,8 @@ def sample_n(pairs, n: int, seed: int):
     return pairs * q + rng.sample(pairs, r)
 
 def main():
-    p = argparse.ArgumentParser(description="Rebuild balanced Pan training mixture from data/sources/*.tsv")
-    p.add_argument("--sources_dir", type=Path, default=Path("data/sources"))
+    p = argparse.ArgumentParser(description="Build a custom mixture from the clean-v5 balanced sources")
+    p.add_argument("--sources_dir", type=Path, default=Path("data/429k/sources"))
     p.add_argument("--out_tsv", type=Path, default=Path("data/train_balanced_custom.tsv"))
     p.add_argument("--total_rows", type=int, default=320000)
     p.add_argument("--w_chat", type=float, default=0.236, help="Weight for cc0_chat_social_50k")

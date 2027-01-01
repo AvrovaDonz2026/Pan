@@ -171,7 +171,7 @@ def main():
             f.write(f'{en}\t{zh}\n')
 
     cfg = {
-        'version': 'pan-v2_1-494k-two-stage-clean',
+        'version': 'pan-clean-v5-v2-mix-filtered',
         'stage1_total': len(stage1),
         'stage1_mix': stage1_mix,
         'stage2_total': len(stage2),
@@ -180,6 +180,7 @@ def main():
     }
     with open(os.path.join(DATA, 'sampling_config_v2.json'), 'w', encoding='utf-8') as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write('\n')
 
     print(f'[done] Stage 1: {len(stage1):,} rows -> {p_s1}')
     print(f'[done] Stage 2: {len(stage2):,} rows -> {p_s2}')
