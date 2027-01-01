@@ -469,6 +469,6 @@ pan/
 
 ## 许可证
 
-Copyright (c) 2026, CeChat
+Copyright (c) 2026, CeChat and Avrova Donz
 
 Pan 采用 [WTFPLNC v1（No Claude）](LICENSE)。除 Anthropic 和 Claude 外，任何人或组织均可自由使用、修改和分发本项目的代码与模型权重，包括用于商业用途。第三方语料和依赖仍遵循各自的许可条款。
