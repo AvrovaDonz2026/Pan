@@ -3,7 +3,7 @@
 > **适用对象**：符合[项目许可条款](LICENSE)的 OpenCode、Command Code、Codex、Antigravity 等 AI Coding Agent 及人类维护者
 >
 > **适用仓库**：`AvrovaDonz2026/pan`（轻量级端侧 CPU 神经机器翻译模型与蒸馏/训练/量化管线）  
-> **生效日期**：2026-12-15  
+> **生效日期**：2026-12-15｜**最后更新**：2027-01-01  
 > **执行原则**：本文档为仓库最高优先级工程契约。任何代码修改、参数调整、脚本新增或文档变更，均须先满足本文档的硬性不变量（Invariants）、接口契约（Contracts）与冒烟验收标准（Definition of Done），方可提交或交付。
 
 ---
@@ -24,8 +24,8 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
 - **[INV-ARCH-03] QAT 零破坏继承契约**：`QATLinear` **MUST** 继承 `nn.Linear`，并通过 `QATLinear.from_linear()` 直接复用原 `linear.weight` 与 `linear.bias` 的 `Parameter` 对象引用，确保：
   1. `state_dict` 键名与非 QAT 模型 **100% 一致**（FP32/BF16 Checkpoint 与 QAT Checkpoint 可无缝互加载）；
   2. `enable_qat()` 调用后权重绑定指针不被打断（`assert self.lm_head.weight is self.embed.weight` 恒成立）；
-  3. 伪量化采用按输出通道对称 INT8（`[-127, 127]`）+ STE 直通估计（`fake_quant_per_channel_int8`）。
-- **[INV-ARCH-04] 深层数值稳定性**：深瘦编码器残差分支 **MUST** 保留 DeepNorm 缩放 `res_scale = 1.0 / math.sqrt(2.0 * cfg.enc_layers)`；敏感算子（`RMSNorm` 内部归约、CTC `log_softmax`）**MUST** 保持 FP32 数值路径，严禁在训练循环中忽略非有限损失（`torch.isfinite(loss)` 失败须立即抛出异常）。
+  3. 权重伪量化采用按输出通道对称 INT8（`[-127, 127]`）+ STE 直通估计（`fake_quant_per_channel_int8`）；新模型激活伪量化默认按 token 动态 `quint8`（`fake_quant_activation_quint8(..., per_token=True)`），并通过 `quantize_activations` 支持 Weight-only → Weight+Activation 分阶段切换及 `unwrap_qat()` 原地还原。
+- **[INV-ARCH-04] 深层数值稳定性**：深瘦编码器残差分支 **MUST** 保留 DeepNorm 缩放 `res_scale = 1.0 / math.sqrt(2.0 * cfg.enc_layers)`，`SSRUDecoderLayer` 默认三支路残差缩放 `1.0 / math.sqrt(3.0 * cfg.dec_layers)`（不缩放缓存递归状态）；新模型默认开启 `depth_scaled_init`、`ssru_soft_bound`（`bound_ssru_update`）、`rms_tied_head`、`learnable_qk` 与共享编码器独立 `encoder_norms`（`unshared_enc_norms`）；编码器逐层清零 padding 位置。敏感算子（`RMSNorm` 内部归约、`SSRU` 遗忘门与递归状态、`RoPE` 旋转、SSRU `cross_entropy`、CTC `log_softmax`）**MUST** 保持 FP32 数值路径；非有限 loss 立即中止，非有限梯度丢弃整次累积窗口并写入 `failure_forensics.pt`（不推进优化器、调度器或 EMA）。
 - **[INV-DEP-01] 最小核心依赖原则**：`requirements.txt` 仅允许 `torch>=2.2.0` 与 `numpy>=1.26.0` 作为强依赖。`sentencepiece`、`datasets`、`openai`、`sacrebleu`、`unbabel-comet` **MUST** 保持可选惰性导入，并在缺失时提供可用的零依赖回退（`ByteLevelTokenizer`、内置合成/离线 `--dry_run`、标准库 `urllib`、`ChrFMBRReranker`）。
 
 ---
@@ -36,14 +36,20 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
 
 | 文件路径 | 核心职责 | 维护约束 |
 | :--- | :--- | :--- |
-| `model.py` | Pan 核心模型库：Per-Channel INT8 QAT（`QATLinear`）、基础算子（`RMSNorm`/`RoPE`/`SwiGLU`/`MHA`/`SSRU`）、`NMTConfig`、`DeepThinNMT`（支持 `ssru`/`ctc`/`ctc_refine` 与 `--share_enc_layers`）及参数统计工具。 | 整个仓库的**唯一权威模型实现**；严禁引入第三方非 PyTorch 依赖。 |
-| `train.py` | 正式训练与冒烟入口：`--mode smoke`（合成重排收敛验证）与 `--mode train`（TSV/JSONL 平行语料训练）；内置 `ByteLevelTokenizer` / `SentencePieceWrapper`、`LengthBucketSampler`、Cosine Warmup、Label Smoothing、Grad Accum、EMA、AMP（CUDA BF16/FP16 + CPU BF16）、QAT 与原子化 Checkpoint 续训。 | 必须直接导入同目录 `model.py`；保存 Checkpoint 须通过临时文件 `.pt.tmp` 原子替换。 |
+| `model.py` | Pan 核心模型库：Per-Channel INT8 权重 + 可选逐 token quint8 激活 QAT（`QATLinear`）、基础算子（`RMSNorm`/`RoPE`/`SwiGLU`/`MHA`/`SSRU`）、`NMTConfig`（含 `qk_norm`/`learnable_qk`/`rms_tied_head`/`ssru_soft_bound`/`decoder_res_scale`/`depth_scaled_init`/`unshared_enc_norms`/`qat_per_token` 开关）、`DeepThinNMT`（支持 `ssru`/`ctc`/`ctc_refine`、`--share_enc_layers` 与独立 `encoder_norms`）及分模块参数统计工具（`count_component_parameters`）。 | 整个仓库的**唯一权威模型实现**；严禁引入第三方非 PyTorch 依赖。 |
+| `train.py` | 正式训练与冒烟入口：`--mode smoke` 与 `--mode train`；内置 `ByteLevelTokenizer` / `SentencePieceWrapper`、`LengthBucketSampler` / `TokenBudgetSampler`（`--max_tokens`）、Cosine / WSD（`--lr_schedule`）与分模块 LR 倍率、Label Smoothing、可选 FP32 `--z_loss_weight`、Grad Accum、EMA、AMP、延迟/分阶段 QAT（`--qat_start_ratio` / `--qat_act_start_ratio`）、非有限梯度整窗丢弃、`--health_gate_*` 早停闸门、`failure_forensics.pt` 与原子化 Checkpoint 续训。 | 必须直接导入同目录 `model.py`；保存 Checkpoint 须通过临时文件 `.pt.tmp` 原子替换。 |
 | `prepare_corpus.py` | 源语料清洗、归一化去重与长度分层抽样工具：支持本地 TXT/TSV/JSONL 与 HuggingFace `datasets` 流式拉取（`--hf_dataset`/`--hf_streaming`），输出标准 TSV 供 `distill_pipeline.py` 使用，内置零网络依赖 `--dry_run` 离线仿真。 | `datasets` 必须惰性导入；`--dry_run` 须在无外网与零可选依赖环境下退出码 `0`。 |
 | `train_spm.py` | 16k 共享 SentencePiece 词表训练与契约校验器：从双语 TSV 或单语 TXT 训练联合 Unigram/BPE 词表（默认 `vocab_size=16384`, `character_coverage=0.9995`, `--byte_fallback`, `--split_digits`），强制校验 `pad=0, bos=1, eos=2, unk=3` 与 `NMTConfig` 一致，支持 `--dry_run` 导出训练配置 JSON。 | `sentencepiece` 必须惰性导入；严禁破坏 `[INV-ARCH-02]` 的特殊 Token ID 顺序。 |
-| `distill_pipeline.py` | 序列级 LLM 蒸馏管线：OpenAI 兼容并发客户端（SDK + `urllib` 回退）、多句 JSON 打包（`--batch_sentences`）、RPM 限速、启发式清洗过滤（空/标点/源句拷贝/语种感知长度比/n-gram 循环）、可插拔 MBR/QE 重排（`ChrFMBRReranker`/`CometKiwiScorer`/`HybridMBRCometReranker`）、JSONL 增量续传与 `--dry_run` 离线仿真。 | 保持无外部依赖即可跑通 `--dry_run`；API 批量 JSON 解析失败必须安全回退逐句调用。 |
+| `distill_pipeline.py` | 序列级 LLM 蒸馏管线：OpenAI 兼容并发客户端（SDK + `urllib` 回退）、多句 JSON 打包（`--batch_sentences`）、RPM 限速、启发式清洗过滤（空/标点/源句拷贝/语种感知长度比/n-gram 循环）、可插拔 MBR/QE 重排（`ChrFMBRReranker`/`CometKiwiScorer`/`HybridMBRCometReranker`）、JSONL 增量续传与 `--dry_run` 离线仿真。 | 保持无外部依赖即可跑通 `--dry_run`；API 批量 JSON 解析失败必须安全回退逐句调用。商用训练数据筛选默认用 `ChrFMBRReranker`，**严禁**使用非商用的 `CometKiwiScorer`（`wmt22-cometkiwi-da`, `CC-BY-NC-SA`）。 |
 | `eval.py` | 统一质量与 `batch=1` CPU 延迟评测入口：加载 `train.py` Checkpoint（支持 `--use_ema`、`--spm_model`、`--shortlist`、`--int8`），支持本地 `--input_tsv` 或 `--flores200`（`--flores_split`/`--src_lang`/`--tgt_lang`），计算 BLEU/chrF++/可选 `--comet` 与端侧吞吐并导出 `--report_json`，内置 16 条 EN-ZH `--dry_run`。 | `sacrebleu` / `datasets` / `unbabel-comet` 必须惰性导入；必须直接复用 `model.py`。 |
 | `shortlist_and_quant.py` | 离线词法 Shortlist 构建器（`pmi_cond`/`cond_prob`/`dice`、压缩 JSON 导出、覆盖率评估）+ 动态 INT8 量化导出与 `batch=1` 多深度（`6/8/10/12L`）CPU 延迟扫描器。 | 动态加载顺序优先本地 `model.py`，次选 `deep_thin_nmt_poc.py`；不破坏 `BenchRow` Markdown 基准输出格式。 |
-| `run_ab_experiment.sh` | 三路解码器 A/B/C 淘汰赛一键编排脚本（`set -euo pipefail`）：支持 `--smoke`（本地 2 核 CPU 极速闭环冒烟）与默认正式模式（Colab T4/L4 固定 `10L Enc, d=256, d_ff=512` 依次跑完 `ssru`/`ctc`/`ctc_refine` 基础训练 + QAT 微调 + `eval.py` 统一评测与汇总表）。 | 保持可执行权限（`chmod +x`）；正式模式仅通过环境变量接收路径与超参，严禁硬编码凭证或私有路径。 |
+| `run_ab_experiment.sh` | 三路解码器 A/B/C 淘汰赛一键编排脚本（`set -euo pipefail`）：支持 `--smoke`（本地 2 核 CPU 极速闭环冒烟）与默认正式模式（Colab T4/L4 固定 `10L Enc, d=256, d_ff=512`，默认 `MAX_TOKENS=4096`，依次跑完 `ssru`/`ctc`/`ctc_refine` 基础训练 + QAT 微调 + `eval.py` 统一评测与汇总表）。 | 保持可执行权限（`chmod +x`）；正式模式仅通过环境变量接收路径与超参，严禁硬编码凭证或私有路径。 |
+| `export_b580.py` | Intel Arc B580 静态 W8A8 校准导出、`18 MiB` L2 驻留审计与 OpenVINO 参考。 | `--dry_run` 须支持非共享与 `--share_enc_layers` 审计；保持与 `model.py` 输出缩放契约一致。 |
+| `export_ada_trt.py` / `ada_ssru_smem.py` / `bench_ada_smem.py` / `bench_gpu_l2.py` | NVIDIA Ada Lovelace (`4070M`/`4080`) 静态 W8A8/FP8 导出、Triton SMEM 融合 `1L-SSRU` 解码器、CUDA Graph + L2 Pinning 基准及 GPU L2 工作集参数校验。 | `bench_gpu_l2.py` 必须把 `model.encoder_norms` 计入 `enc_params`；`ada_ssru_smem.py` 须保持与 `model.py` 数值对齐。 |
+| `scripts/` | 429k / v2.1 两阶段训练脚本（`train_balanced_429k_4080.sh` / `train_v2_two_stage_4080.sh`）、词表/Shortlist 构建与 Stage 2 配比生成器（`rebuild_v2_two_stage.py`、`build_stage2_mix.py`、`build_paired_stage2.py`）。 | 未经许可不要修改 `scripts/build_paired_stage2.py`（已发布固定 SHA-256）；编辑指令泄漏过滤统一放在 `scripts/rebuild_v2_two_stage.py`。 |
+| `autodl_4080/` | RTX 4080 环境、Triton 基准、97k 训练（`02_train_full_4080.sh`）、共享层消融（`03_train_shared_ablation_4080.sh`）、语料扩增与 LLM 精筛脚本（`00`–`05`）及操作指南。 | 保持 4080 训练脚本默认 `--max_tokens 4096`、WSD、`--decoder_lr_scale 0.5` 与 `--qat_start_ratio 0.90`。 |
+| `tests/` | CPU 回归测试集：`test_training_stability.py`（动态分批、FP32 递归/RoPE、归一化输出头、深度缩放初始化、共享层独立 norm、分阶段 QAT 与续训一致性、Z-loss 累积一致性、早停健康闸门、编辑指令泄漏过滤）与 `test_paired_stage2.py`（Stage 2 配比与溯源）。 | 无需外网与大型训练语料即可在 CPU 上完整运行（26 项测试）。 |
+| `README_BALANCED_429K.md` / `docs/STAGE2_MIXES.md` | 429k / v2.1 训练套件指南与 Stage 2 固定配比/SHA-256 复现规范。 | 改动训练配方或数据构建时同步更新。 |
 | `deep_thin_nmt_poc.py` | 单文件零依赖 PoC 原型（仅依赖 `torch`），用于独立复现合成重排收敛与 `ssru` vs `ctc` 动态 INT8 基准对比。 | 保持单文件自包含、不依赖同目录其他 `.py` 文件，作为轻量化对照基准保留。 |
 | `requirements.txt` | 依赖声明：核心最小依赖（`torch>=2.2.0`, `numpy>=1.26.0`）与注释化的可选依赖分组（`sentencepiece`、`datasets`、`openai`、`sacrebleu`、`unbabel-comet`）。 | 未经明确批准，禁止将可选依赖提升为无条件强依赖。 |
 | `README.md` | 项目总览、架构对比表、一条龙实战闭环命令、Colab 训练命令与实测基准数据表。 | 须与 CLI 参数、默认超参及实测数据严格同步；不得删减已有实测基准数字与 Mermaid 图。 |
@@ -56,10 +62,10 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
 
 1. **`model.py` 核心契约**：
    - `VALID_DECODER_TYPES = ("ssru", "ctc", "ctc_refine")`
-   - `NMTConfig`：字段默认值（`vocab_size=16384, d_model=256, n_heads=8, d_ff=512, enc_layers=10, dec_layers=1, decoder_type="ssru", share_enc_layers=False, ctc_upsample=2, ctc_refine_layers=1, max_len=256, pad_id=0, bos_id=1, eos_id=2, unk_id=3`）以及 `to_dict()` / `from_dict(data)`（`from_dict` 须保持向前兼容、忽略未知字段）。
-   - `QATLinear(nn.Linear)` 与 `QATLinear.from_linear(linear, qat_enabled=True)`、`fake_quant_per_channel_int8(weight, eps=1e-8)`、`set_module_qat(module, enabled=True) -> int`。
+   - `NMTConfig`：字段默认值（`vocab_size=16384, d_model=256, n_heads=8, d_ff=512, enc_layers=10, dec_layers=1, decoder_type="ssru", share_enc_layers=False, ctc_upsample=2, ctc_refine_layers=1, max_len=256, pad_id=0, bos_id=1, eos_id=2, unk_id=3`）以及 `to_dict()` / `from_dict(data)`（`from_dict` 须保持向前兼容、忽略未知字段；对于新增稳定化开关 `qat_per_token`、`ssru_soft_bound`、`decoder_res_scale`、`rms_tied_head`、`learnable_qk`、`depth_scaled_init`、`unshared_enc_norms`，缺失时默认回退 `False` 以兼容旧检查点）。
+   - `QATLinear(nn.Linear)` 与 `QATLinear.from_linear(linear, qat_enabled=True, quantize_activations=True)`、`fake_quant_per_channel_int8(weight, eps=1e-8)`、`set_module_qat(module, enabled=True, quantize_activations=True) -> int`。
    - `DeepThinNMT` 公开方法：
-     - `enable_qat(enabled: bool = True) -> int`
+     - `enable_qat(enabled: bool = True, quantize_activations: bool = True) -> int`、`unwrap_qat() -> int`
      - `encode(src_ids, src_mask=None) -> Tensor`
      - `forward(src_ids, tgt_in_ids=None, src_mask=None)`（`ssru`/`ctc` 返回 logits；`ctc_refine` 返回 `(logits1, logits2)`）
      - `forward_ssru` / `forward_ctc` / `forward_ctc_refine`
@@ -68,10 +74,10 @@ Pan 面向**通用 4 核 CPU、单请求无批处理（`batch=1`）**实时翻�
      - `translate_ctc_refine_greedy(src_ids) -> Tuple[List[int], float, float]`
      - `translate_greedy(src_ids, max_new_tokens=64, shortlist_ids=None) -> Tuple[List[int], float, float]`
      - `ctc_collapse(raw_ids: List[int], blank_id: int = 0) -> List[int]`
-   - `count_unique_parameters(model) -> int` 与 `estimate_model_size(model) -> Dict[str, float]`（按对象 `id(p)` 去重，防止绑定词表与共享层重复计参）。
+   - `count_unique_parameters(model) -> int`、`count_component_parameters(model) -> Dict[str, int]` 与 `estimate_model_size(model) -> Dict[str, float]`（按对象 `id(p)` 去重，防止绑定词表与共享层重复计参）。
 
 2. **`train.py` Checkpoint Schema 契约**：
-   - `save_checkpoint()` 写入的字典键集合 **MUST** 保留：`config`、`model_state_dict`、`optimizer_state_dict`、`scheduler_state_dict`、`ema_state_dict`、`step`、`epoch`、`best_loss`、`qat_enabled`、`args`。
+   - `save_checkpoint()` 写入的字典键集合 **MUST** 保留：`config`、`model_state_dict`、`optimizer_state_dict`、`scheduler_state_dict`、`ema_state_dict`、`step`、`epoch`、`best_loss`、`qat_enabled`、`args`（并兼容附加键：`qat_quantize_activations`、`rng_state`、`cuda_rng_state`、`scaler_state_dict`、`epoch_progress`、`health_state`）。
 
 3. **`distill_pipeline.py` 与 `shortlist_and_quant.py` 扩展契约**：
    - `BaseTeacher`（`generate`, `generate_batch`）、`CandidateReranker`（`score_candidates`, `select_best`）、`DistillationPipeline.run(samples, checkpoint_jsonl=None, resume=False)`。
@@ -99,15 +105,29 @@ python3 -m py_compile \
   distill_pipeline.py \
   eval.py \
   shortlist_and_quant.py \
-  deep_thin_nmt_poc.py
+  export_b580.py \
+  export_ada_trt.py \
+  ada_ssru_smem.py \
+  bench_gpu_l2.py \
+  deep_thin_nmt_poc.py \
+  scripts/rebuild_v2_two_stage.py \
+  scripts/build_stage2_mix.py \
+  scripts/build_paired_stage2.py \
+  tests/test_training_stability.py \
+  tests/test_paired_stage2.py
 
-bash -n run_ab_experiment.sh && test -x run_ab_experiment.sh
+bash -n \
+  run_ab_experiment.sh \
+  autodl_4080/02_train_full_4080.sh \
+  autodl_4080/03_train_shared_ablation_4080.sh \
+  scripts/train_balanced_429k_4080.sh \
+  scripts/train_v2_two_stage_4080.sh && test -x run_ab_experiment.sh
 ```
 - **通过标准**：退出码 `0`，无语法错误或警告；`run_ab_experiment.sh` 具备可执行权限；检查结束后确保仓库中无未清理的 `__pycache__/`。
 
 ### Step 2：`train.py --mode smoke` 全分支回归（SSRU / CTC / CTC-Refine + QAT + Resume）
 
-可用 `python3 -m unittest discover -s tests -v` 在 CPU 上验证动态分批、非有限梯度、FP32 递归及累积等价性。新训练默认开启 `--qk_norm`，可用 `--no-qk_norm` 关闭。加入 `--max_tokens 4096`（别名 `--max-tokens`）后改用每侧填充位置预算，设为 0 时按 `--batch_size` 分批。
+可用 `python3 -m unittest discover -s tests -v`（26 项 CPU 回归测试）验证动态分批、非有限梯度、FP32 递归、深度缩放初始化、共享层独立 norm、分阶段 QAT 与续训一致性、Z-loss 累积一致性、早停健康闸门及编辑指令泄漏过滤。新训练默认开启 `--qk_norm`，可用 `--no-qk_norm` 关闭。加入 `--max_tokens 4096`（别名 `--max-tokens`）后改用每侧填充位置预算，设为 0 时按 `--batch_size` 分批。
 ```bash
 rm -rf /tmp/pan_ci && mkdir -p /tmp/pan_ci/ckpt_ssru
 
@@ -138,12 +158,21 @@ python3 train.py \
   --d_model 128 --n_heads 4 --d_ff 256 --enc_layers 6 --dec_layers 1 \
   --smoke_samples 256 --batch_size 32 --epochs 2 --max_steps 16 \
   --qat --log_every 8
+
+# 2.5（可选）共享编码器独立 norm + 分阶段 QAT + Z-loss 冒烟
+python3 train.py \
+  --mode smoke --share_enc_layers \
+  --d_model 64 --n_heads 2 --d_ff 128 --enc_layers 4 \
+  --max_steps 4 --batch_size 8 \
+  --qat --qat_start_ratio 0.25 --qat_act_start_ratio 0.75 \
+  --z_loss_weight 1e-4 --log_every 2
 ```
 - **通过标准**：
-  - 四个命令均退出码 `0`，全程无 `NaN`/`Inf` 异常；
-  - 日志明确打印 `[QAT] Enabled per-channel INT8 fake quantization on ... Linear layers.`，且权重绑定断言通过；
+  - 四个必跑命令（及可选 2.5）均退出码 `0`，全程无 `NaN`/`Inf` 异常；
+  - 启动日志输出分模块参数统计 `Breakdown: N_emb=... | N_enc=... | N_dec=...`；
+  - 日志明确打印 `[QAT] Activated ... STE QAT ... on ... Linear layers.`，且权重绑定断言通过；
   - 2.2 明确打印 `[Resume] Restored state: starting at epoch=..., global_step=16` 并正常推进至 `step 24`；
-  - `ctc_refine` 同时输出 `l1` 与 `l2` 联合损失。
+  - `ctc_refine` 同时输出 `l1` 与 `l2` 联合损失；2.5 输出 `Weight-only -> Weight+Activation` 切换与 `z:` 指标。
 
 ### Step 3：`distill_pipeline.py` 批量打包与增量续传验证
 ```bash
@@ -255,15 +284,15 @@ python3 distill_pipeline.py \
     --batch_size 128 --grad_accum 2 --ema \
     --save_dir /content/drive/MyDrive/pan/ckpts/ssru_10l --save_every 500
   ```
-- CUDA 环境下 `train.py` 自动选择 BF16 或 FP16 + `GradScaler`。单独启动低学习率 QAT 微调阶段时，用 `--resume <fp_best.pt> --reset_scheduler --qat --qat_start_ratio 0 --lr 1e-4`。常规续训保留优化器状态。
+- CUDA 环境下 `train.py` 自动选择 BF16 或 FP16 + `GradScaler`。正式训练推荐搭配 `--max_tokens 4096 --lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5` 与延迟 QAT（`--qat --qat_start_ratio 0.90`）。单独启动低学习率 QAT 微调阶段时，用 `--resume <fp_best.pt> --reset_scheduler --qat --qat_start_ratio 0 --lr 1e-4`。常规续训保留优化器状态。
 - 进行三路解码器同数据对比时，优先通过 `DATA_TSV=... SPM_MODEL=... VAL_TSV=... OUT_DIR=... ./run_ab_experiment.sh` 统一编排基础训练、QAT 微调与 `eval.py` 评测，确保三路超参与数据完全一致。
 
 ### 4.3 严格安全与仓库卫生红线
 - **[SEC-01] 零凭证入库**：**严禁**将任何 API Key、GitHub PAT（`ghp_*`/`github_pat_*`）、私有网关凭证、Bearer Token、内部认证 Cookie 或含敏感 Token 的 `--extra_header` 硬编码进源代码、测试脚本、Markdown 文档、配置文件或 Git 提交历史。文档中一律使用 `<your-key>`、`https://<gateway-host>/v1` 等占位符。
-- **[SEC-02] 禁止提交二进制与临时产物**：**严禁**向仓库提交以下内容：
+- **[SEC-02] 禁止提交二进制与临时产物**：除 `MANIFEST.json` 登记、通过 Git LFS 正式纳管的 `data/` 版本化语料包外，**严禁**向仓库提交以下内容：
   - Python 缓存：`__pycache__/`、`*.pyc`、`*.pyo`；
   - 模型权重与临时断点：`*.pt`、`*.pt.tmp`、`*.pth`、`*.ckpt`、`*.safetensors`；
-  - 蒸馏与语料大文件：`distilled_train.tsv`、`*.jsonl`、`*.tsv`、`lexical_shortlist.json`、`*.model`、`*.vocab`。
+  - 未纳管的本地临时输出与草稿目录：`work/`、`runs/`、`publish/`、`/tmp/` 产物及临时生成的 `*.tsv`/`*.jsonl`/`*.model`/`*.vocab`/`lexical_shortlist.json`。
 - **[SEC-03] 最小改动原则**：除非任务明确要求，否则不要修改与当前任务无关的文件，尤其不要在未授权情况下改动 `deep_thin_nmt_poc.py` 的单文件零依赖基准或破坏已有 Checkpoint 兼容性。
 
 ### 4.4 文档同步规则（Doc-as-Code）

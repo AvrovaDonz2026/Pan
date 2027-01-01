@@ -1,6 +1,6 @@
 # Pan 技术架构白皮书
 
-> **文档版本**：v2.1（2026-12-20）｜**代码基线**：`AvrovaDonz2026/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `shortlist_and_quant.py` / `export_b580.py`）  
+> **文档版本**：v2.2（2027-01-01）｜**代码基线**：`AvrovaDonz2026/pan`（`generate_seed_corpus.py` / `prepare_corpus.py` / `distill_pipeline.py` / `model.py` / `train.py` / `eval.py` / `shortlist_and_quant.py` / `export_b580.py` / `ada_ssru_smem.py` / `export_ada_trt.py` / `bench_ada_smem.py` / `bench_gpu_l2.py`）  
 > **目标规格**：通用 4 核 CPU、`batch=1` 实时吞吐 **>1,000 tok/s**、单语对 INT8 体积 **10–20 MB**，以 **Public Domain / CC0 / 自合成零署名语料** 与现代多语言 LLM 序列级蒸馏逼近大模型翻译质量。
 
 ---
@@ -21,14 +21,14 @@ flowchart TB
     subgraph ENC["Deep & Thin Encoder (默认 N=10 层, 可选 share_enc_layers 每 2 层共享权重)"]
         direction TB
         H0 --> N1["Pre-RMSNorm"]
-        N1 --> MHA["Multi-Head Attention (8 Heads × d_head=32) + RoPE"]
+        N1 --> MHA["Multi-Head Attention (8 Heads × d_head=32) + QK-RMSNorm (可学习每头增益) + RoPE"]
         MHA --> R1["DeepNorm 残差叠加: x + (1/sqrt(2N)) · Attn"]
         H0 --> R1
         R1 --> N2["Pre-RMSNorm"]
         N2 --> FFN["SwiGLU FFN: w_gate_up(256→1024) → SiLU·Up → w_down(512→256)"]
         FFN --> R2["DeepNorm 残差叠加: x + (1/sqrt(2N)) · FFN"]
         R1 --> R2
-        R2 --> LOOP{"循环执行 N 次 (share=True 时索引 layer_idx // 2)"}
+        R2 --> LOOP{"循环执行 N 次 (逐层 padding 归零; share=True 时默认独立 encoder_norms)"}
         LOOP --> ENORM["enc_norm (RMSNorm) → enc_out: [B, T_src, 256]"]
     end
 
@@ -37,11 +37,11 @@ flowchart TB
     subgraph B1["分支 A: ssru (默认稳态, 1L 自回归)"]
         direction TB
         KV["预计算 Cross-Attn K/V 缓存 (GEMM)"]
-        TGT["tgt_in_ids → Tied Embed: [B, T_tgt, 256]"] --> D1["Pre-RMSNorm → SSRU 遗忘门递归: c_t = f_t⊙c_{t-1} + (1-f_t)⊙u_t"]
-        D1 --> D2["Pre-RMSNorm → Cross-Attn (复用 KV 缓存) + SwiGLU FFN"]
+        TGT["tgt_in_ids → Tied Embed: [B, T_tgt, 256]"] --> D1["Pre-RMSNorm → SSRU 遗忘门递归 (FP32, 候选 u 平滑上界 u/√(1+mean(u²)))"]
+        D1 --> D2["Pre-RMSNorm → Cross-Attn (QK-Norm + KV 缓存) + SwiGLU FFN (三支路残差均乘 1/√(3N_dec))"]
         KV --> D2
         D2 --> DN1["dec_norm → [B, T_tgt, 256]"]
-        DN1 --> SL["Tied lm_head / Lexical Shortlist (K=64–256)"]
+        DN1 --> SL["归一化 Tied lm_head (γ·E/‖E‖₂) / Lexical Shortlist (K=64–512)"]
         SL --> OUT1["SSRU Logits: [B, T_tgt, V 或 K]"]
     end
 
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph B3["分支 C: ctc_refine (2-Step 迭代精修)"]
         direction TB
-        UP2["Step 1: _ctc_step1 → h1 + logits1"] --> ARG["argmax(logits1.detach) → draft_ids → Tied Embed → draft_emb"]
+        UP2["Step 1: _ctc_step1 → h1 + logits1"] --> ARG["topk(logits1.detach, k=4) 软概率加权嵌入反馈 → draft_emb"]
         UP2 --> CAT["concat([h1, draft_emb]): [B, 2·T_src, 512]"]
         ARG --> CAT
         CAT --> FUSE["refine_fuse (512→256) → refine_layers (RoPE) → refine_norm"]
@@ -72,13 +72,15 @@ flowchart TB
 Pan 编码器抛弃了原始 Transformer 与初代 Bergamot 的 Post-LN / 绝对正弦位置编码 / ReLU FFN 组合，改用面向深度收敛与端侧 SIMD 友好的现代轻量模块：
 
 1. **深度优先的参数分配**：Transformer 单层参数量按 $O(d_{\text{model}}^2)$ 增长，按层数 $N$ 线性增长。将 `d_model` 从 `512` 减半至 `256` 后，单层参数量压缩至原来的 $1/4$（仅 `0.656M`），同等参数预算即可堆叠 `10–12` 层深度，充分完成跨语言句法重排与多跳（multi-hop）语义路由。
-2. **Pre-RMSNorm**：去除 LayerNorm 的均值中心化步骤，仅保留均方根归一化，减少一次全局归约（reduction）与访存带宽占用；同时保证 10–12 层深网络在前向与反向传播中的梯度通畅。
+2. **Pre-RMSNorm**：去除 LayerNorm 的均值中心化步骤，仅保留均方根归一化，减少一次全局归约（reduction）与访存带宽占用；同时保证 10–12 层深网络在前向与反向传播中的梯度通畅。编码器在进入及离开每一层时显式清零填充位置（`masked_fill(padding, 0)`），防止 padding query 经过 `RMSNorm` / 注意力漂移后污染激活量化范围与 QAT。
 3. **RoPE（旋转位置编码）**：直接对 `Q/K` 施加相对位置复数旋转，不引入额外可学习位置表参数，具备良好的长句外推能力，并同步复用于 `ctc` / `ctc_refine` 上采样后的 `2·T_src` 序列（预计算缓存长度 `max_len * ctc_upsample`）。
 4. **SwiGLU FFN（`d_ff = 2 × d_model = 512`）**：在窄维度下提供比 ReLU 更强的非线性门控特征选择；实现上将 `w_gate` 与 `w_up` 融合为单次线性投影 `w_gate_up (256 → 1024)`，减少一次 GEMM/GEMV 调度开销。
-5. **DeepNorm 残差缩放**：为避免 10–12 层深瘦编码器在训练初期出现激活方差膨胀，编码层残差支路显式乘以 $\alpha = \frac{1}{\sqrt{2N_{\text{enc}}}}$（`N=10` 时 $\alpha \approx 0.2236$），大幅降低学习率 Warmup 调参敏感度。
+5. **DeepNorm 残差缩放**：为避免 10–12 层深瘦编码器在训练初期出现激活方差膨胀，编码层残差支路显式乘以 $\alpha = \frac{1}{\sqrt{2N_{\text{enc}}}}$（`N=10` 时 $\alpha \approx 0.2236$），大幅降低学习率 Warmup 调参敏感度。`SSRUDecoderLayer` 的递归、交叉注意力与 FFN 三条残差支路同步乘以 $\frac{1}{\sqrt{3N_{\text{dec}}}}$（`--decoder_res_scale`，不缩放缓存的递归状态）。
 6. **权重共享与初始化约束**：
    - **Tied Embeddings All**：源词表、目标词表与 `lm_head` 共享同一份 `[V, d_model]` 矩阵（`V=16,384, d=256` 仅占 `4.19M` 参数），初始化采用 `N(0, 0.02^2)` 并强制将 `pad_id=0` 行清零，防止初始 Logits 方差过大导致梯度尖峰。
    - **可选跨层参数共享（`share_enc_layers=True`）**：每 2 层编码器共享一组物理权重（10 层逻辑深度仅存 5 组物理层），可将 `10L-SSRU` / `10L-CTC` 总参数从 `11.54M` 压至 `8.26M`（INT8 约 `7.88 MB`），面向 <8 MB 超轻量客户端或嵌入式 MCU 场景。
+   - **独立每层 `RMSNorm`（`unshared_enc_norms=True`）**：开启 `share_enc_layers=True` 时新模型默认将归一化参数迁至每逻辑层独立的 `encoder_norms`（`10L, d=256` 下较共享 norm 仅多出 `2,560` 个参数，不保留无用的内部 `norm1`/`norm2`），以缓解谱半径累积并归入 encoder `no_decay` 参数组；缺失该字段的旧共享检查点默认回退 `False`，保持 `strict=True` 兼容加载。
+   - **深度缩放输出初始化（`depth_scaled_init=True`）**：新模型默认按分支深度缩放残差输出投影权重——编码器 / CTC / Refinement 层的 `o_proj`、`w_down` 乘以 `(2L)^-0.5`，SSRU 解码器的 `ssru.proj.weight`、`cross_attn.o_proj.weight`、`ffn.w_down.weight` 乘以 `(3L)^-0.5`，同时保持 `ssru.proj.bias` 遗忘门偏置为 `1.0`；旧检查点缺失该字段时默认为 `False`。
 
 ### 1.3 硬件 SIMD 与 Cache Line 对齐原则
 
@@ -227,6 +229,8 @@ flowchart LR
 - **SSRU**：候选更新为 `u / sqrt(1 + mean(u²))`，逐 token 计算；每层的递归、交叉注意力和 FFN 三个残差分支均乘 `1/sqrt(3 × dec_layers)`，不缩放缓存状态。编码器仍按 `1/sqrt(2 × enc_layers)` 缩放。
 - **温度和绑定词表**：QK 归一化后仅对 Q 乘每头可学习增益（初始 1，限制在 `[0.25, 4]`），兼容缓存 K/V。输出投影对已经归一化的隐藏态使用 `γ × E[i] / ‖E[i]‖₂`，零行分母取 1。词表参数仍共享，初始化标准差仍为 0.02；短名单折叠行系数，CTC 反馈仍取原始输入向量。两类温度都不做权重衰减。标准 10+1 层、8 头非共享 SSRU 新增 89 个标量，不改变 MiB 级体积估算。
 - **学习率**：编码器、解码器和共享词表各有倍率，按倍率和是否衰减分组。可选 WSD 在预热和末段余弦衰减间保持峰值，按成功更新次数推进；两阶段 4080 脚本默认保留最后 40% 用于衰减，解码器使用半速。
+- **分阶段 QAT、Z-loss 与健康闸门**：可选 `--qat_act_start_ratio` 支持单次训练内从 Weight-only QAT 平滑过渡到 Weight+Activation QAT（断点续训保留过渡步与激活量化状态）；可选 `--z_loss_weight`（默认 `0.0`）按有效 token 计算 FP32 logit Z-loss（验证集保持纯 NLL/CE/CTC，不影响评测口径）；可选 `--health_gate_*`（默认关闭）在连续异常或超过硬上限时将 `health_state` / 批次诊断写入 `failure_forensics.pt` 并中止。
+- **分模块参数统计**：`count_component_parameters()` 与 `estimate_model_size()` 按对象引用去重拆分 `N_emb` / `N_enc` / `N_dec`，并在训练启动时打印各自占比，便于 `D/N` 与压缩比实验对账。
 - **Shortlist 同步量化验证**：在 `translate_ssru_greedy` 与 `shortlist_and_quant.py` 中，被裁剪出的 `[K, 256]` Shortlist 权重子集同样经过逐行对称 INT8 量化，确保训练期假量化、PyTorch 验证与 Phase 4 原生 SIMD 内核之间的数值余弦相似度 `> 0.999`。
 
 ---
@@ -302,17 +306,19 @@ flowchart LR
    - 早期短程（`poc_qat_gap.py`）因权重与激活尚未放大，纯 FP32 + PTQ 仅掉 `-0.10 pp` `1-WER`（`S2 Top-1` 一致率 `99.19%`），但纯权重 QAT 未覆盖激活漂移。
    - **1,500 步高收敛量化对比（`poc_qat_gap_long.py`）**：随收敛推进，权重 `Max|W|` 翻倍（`2.00×`）、线性输入激活峰值增长 `1.48×–1.97×`（`encoder_layers` `Peak/RMS` 达 `99.43×`），全词表 PTQ Dynamic INT8 出现 **`-2.25 pp`** Exact Match 掉分（`53.25% → 51.00%`）；在最后 **15% 低 LR 尾巴（`--qat --qat_start_ratio 0.85`）** 开启 **权重 per-channel + 激活 per-tensor `quint8` STE QAT** 后，全词表 INT8 升至 `52.50%` EM（`+1.50 pp` vs PTQ）、Shortlist INT8 升至 **`59.00%` EM / `96.40%` `1-WER` / `99.73%` `S2 Top-1`**（比 PTQ 与纯 FP32 基线均高 `+1.50 pp`）。
    - **最终 Phase 2 量化建议**：默认启用 **`--qat --qat_start_ratio 0.85`**（末段 15% 低 LR 权重+激活 STE QAT）+ `unwrap_qat()` 导出 Dynamic INT8 + `k=512` Shortlist。
+   - **生产代码演进（当前 `main`）**：在历史 `poc_qat_gap_long.py` per-tensor 验证基础上，`model.py` / `train.py` 已将新模型默认激活伪量化升级为 **逐 token 动态 `quint8`（`--qat_per_token`）**，支持 `--qat_act_start_ratio` 实现单次训练内 Weight-only → Weight+Activation 分阶段切换；两个 4080 两阶段脚本将延迟 QAT 起点设为 `0.90`。
 4. **3,000 步三路锦标赛与 Step-2 Loss 权重预热（`poc_tournament_3k_*.py` & `poc_refine_fix_*.py`）**：
    - 在 12,000 句训练 / 500 句验证、3,000 步、末段 15% W+A STE QAT 的严格对照下，单线程 CPU `batch=1` 动态 INT8 + Shortlist 实测：`1L-SSRU` 达 `100.00%` EM（`5.35 ms/句`、`2,244 tok/s`）；`1-Step CTC` 达 `99.20%` EM（`2.02 ms/句`、`5,934 tok/s`，**2.65×** 加速）；未加预热的 `2-Step CTC-Refine` 基线（`w_ref=1.0`）仅达 `95.20%` EM（Step 500 仅 `12.00%`），原因在于训练初期 Step-2 噪声梯度经 `h1` 全额反传拖慢了 Step-1 对齐。
    - **修复对照**：硬截断 `h1.detach()` 虽缓解初期拖拽（Step 500 `17.40%`），但切断了中后期 Step-2 对共享 Encoder 的协同监督，Full Vocab QAT-INT8 停在 `89.40%`（Shortlist `98.60%`）；而**保持 `h1` 不断梯度 + 前 30% 将 `refine_loss_weight` 从 `0 → 0.5` 线性预热**（`--refine_loss_weight 0.5 --refine_loss_warmup_ratio 0.30`）在 Step 500 即跳升至 `34.60%`（`+22.60 pp`），Step 3,000 达到 **Full Vocab QAT-INT8 `100.00%` EM / Shortlist QAT-INT8 `99.80%` EM**（FP32 与 PTQ+SL 均为 `100.00%`，`L1=0.0003`、`AdjRep=0.000%`），在保持 `2.65 ms/句`（`4,522 tok/s`，**2.02×** 快于 `1L-SSRU`）的同时全面反超 `1-Step CTC` 并追平自回归质量。
 
-### 5.5 目标部署端矩阵：端侧 CPU L2/L3 vs 云端 Intel Arc B580（`18 MiB` L2）
+### 5.5 目标部署端矩阵：端侧 CPU L2/L3 vs 云端 Intel Arc B580 vs NVIDIA Ada Lovelace
 
-Pan 明确区分两类硬件缓存部署形态，共享同一训练权重但采用不同的推理图策略：
+Pan 明确区分三类硬件缓存部署形态，共享同一训练权重但采用不同的推理图策略：
 
 | 部署形态 | 目标硬件与缓存预算 | 量化与词表策略 | 推理图与批处理策略 |
 | :--- | :--- | :--- | :--- |
 | **端侧即时翻译（Edge）** | 通用 CPU（单核 L2 `1–2 MiB` / L3 `16–36 MiB`，含 13/14 代酷睿共享 LLC） | INT8 权重 + `k=512` 句级 Shortlist（Decoder `0.75 MB` + Shortlist `128 KB` 完整驻留单核 L2） | **`batch=1` 单核绑定**（避免 OpenMP 同步开销）；可选 CTC-Draft + `1L-SSRU` 投机并行验证（`t=4/8` 小 GEMM 提速 `1.92×–2.55×`） |
-| **云端高并发 API（Cloud Token Serving）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，由 `export_b580.py`（commit `31adba9`）导出审计：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cos `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`）；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
+| **云端高并发 API（Intel Arc B580）** | **Intel Arc B580**（Xe2 `18 MiB` 共享 L2、`233 TOPS` INT8 XMX、`456 GB/s`、`12 GB` VRAM，需开 Resizable BAR） | **全链路静态 W8A8（含 Tied Embedding 量化）**，由 `export_b580.py`（commit `31adba9`）导出审计：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cos `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cos `0.998815`）；**关闭句级动态 Shortlist**，直接走规整 `16k` 全词表 XMX GEMM | **OpenVINO GPU / Level Zero 静态图** + 固定 Shape 分桶（`batch ∈ {8,16,32,64}`, `seq_len ∈ {32,64,128,256}`）+ `1L-SSRU` Continuous Batching（12 GB 显存可同时常驻数十个语对，热点模型常驻 `18 MiB` L2） |
+| **NVIDIA Ada 加速与导出（RTX 4070M / 4080）** | **Ada Lovelace**（`4070M` `32 MiB` L2 / `4080` `64 MiB` L2） | 静态 W8A8 / FP8（`export_ada_trt.py` 复用 `export_b580.py` 校准与导出），支持 `k=512` Shortlist 或全词表 `16k` | `ada_ssru_smem.py` Triton SMEM 融合 `1L-SSRU` 解码器 + 硬件 `cudaAccessPolicyWindow` L2 持久化钉扎 + CUDA Graph 回放（单句评测入口：`eval.py --fast_decode`） |
 
 - **扩大版压力测试结论（`poc_scaleup_*.py`，`V=1,024`, 25k/1k, 45% 主从句倒装）**：在长句强重排语对（如 En↔Zh）上，`1L-SSRU` 以 **`95.38%` 1-WER / `34.3%` EM** 断层领先 `1-Step CTC`（`58.72%`）与 `2-Step CTC-Refine`（`Shared 6L` `58.61%`），确立 `1L-SSRU` 为 En↔Zh 绝对生产主力；同时 `--share_enc_layers` 不仅压缩 `33.2%` 参数，还在有限步数下带来 `+15.65 pp` 正则化收益。

@@ -29,6 +29,8 @@ bash pan_repo/autodl_4080/01_bench_smem_4080.sh
    - `Triton SMEM + L2 Pin + Shortlist k=512`（LM head 压缩至 256 KB，全程 L1/L2 驻留）
 3. **静态 W8A8/FP8 导出与 L2 驻留审计**（同时输出 `4080` 64 MiB L2 与目标 `4070m` 32 MiB L2 的审计报告）。
 
+CUDA 单句评测也可直接调用 `eval.py --device cuda --fast_decode`（需要 Triton；编码器 FP32、解码器 FP16，QAT 检查点以浮点权重运行，自动捕获 CUDA Graph）。
+
 ### 实测 L1 / L2 缓存命中率（Nsight Compute）
 
 ```bash
@@ -45,13 +47,15 @@ ncu --metrics l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct,dram__byte
 bash pan_repo/autodl_4080/02_train_full_4080.sh
 ```
 
-训练配置：`10L+1L` Unshared SSRU（`11.19 MiB` W8A8），`batch=128`，`15,000` steps（~20 epochs），`lr=5e-4` cosine warmup，最后 25% 启用 `QAT`（`--qat_start_ratio 0.75`）+ 修复版 `Warmup EMA`，训练完自动跑 `a_ui / b_hard_long / c_entities` 三套评测（GPU + CPU 1-Thread INT8）并导出 `4070m` 与 `4080` 的静态量化包。
+训练配置：`10L+1L` Unshared SSRU（`11.19 MiB` W8A8），默认使用 `--max_tokens "${MAX_TOKENS:-4096}"` 动态填充预算（设 `MAX_TOKENS=0` 可回退固定 `batch=128`），`15,000` steps（~20 epochs），`lr=5e-4`、`--lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5`，最后 10% 启用逐 token 激活 `QAT`（`--qat_start_ratio 0.90`）+ 修复版 `Warmup EMA`，训练完自动跑 `a_ui / b_hard_long / c_entities` 三套评测（GPU + CPU 1-Thread INT8）并导出 `4070m` 与 `4080` 的静态量化包。
 
-如需顺手对比 `8.01 MiB`（2x Shared Encoder）版本在满收敛下的质量差：
+如需顺手对比 `8.01 MiB`（2x Shared Encoder）版本在满收敛下的质量差（同样使用 `--max_tokens 4096`、WSD、解码器半速与 `--qat_start_ratio 0.90`，新模型默认开启 `--unshared_enc_norms` 保留每逻辑层独立 `RMSNorm`）：
 
 ```bash
 bash pan_repo/autodl_4080/03_train_shared_ablation_4080.sh
 ```
+
+> 如需使用更新的均衡 429k 或 v2.1 494k 两阶段套件，请改用 `scripts/train_balanced_429k_4080.sh` 或 `scripts/train_v2_two_stage_4080.sh`（详见 [../README_BALANCED_429K.md](../README_BALANCED_429K.md)）；配对第二阶段实验见 [../docs/STAGE2_MIXES.md](../docs/STAGE2_MIXES.md)。
 
 
 ## 5. 零归属权语料扩增（97k → 550k+，本地 RTX 4080 vLLM SeqKD）

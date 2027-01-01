@@ -37,7 +37,7 @@ Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深编码器和�
 | **编码器微架构** | 6 层宽网络（`d=512`）、Post-LN、ReLU | **10–12 层深瘦网络**（`d=256, d_ff=512`）、Pre-RMSNorm + RoPE + SwiGLU + DeepNorm | 同样预算下更深的语义组合能力，权重严格对齐 64B Cache Line 与 SIMD 宽度 |
 | **第二阶段语料** | 教师模型生成译文 | 已有平行句对与独立发布的八类合成句对 | 保留源文件和原始行号，可在相同长度下比较配比 |
 | **解码器与并行度** | 2L SSRU 自回归 | **1L-SSRU + Shortlist**（默认稳态）/ **1-Step CTC** / **2-Step CTC-Refine** | 将串行 GEMV 压缩至单层或 1–2 步整句并行 GEMM |
-| **量化工作流** | 训练后离线静态量化（PTQ） | **44 层 Per-Channel INT8 QAT** + EMA + 动态/静态导出（含 `export_b580.py`） | 直接面向端侧与 B580 INT8 推理引擎定型，收敛更稳 |
+| **量化工作流** | 训练后离线静态量化（PTQ） | **Per-Channel 权重 + 逐 Token 激活 STE QAT**（支持延迟/分阶段切换）+ EMA + 动态/静态导出（`export_b580.py` / `export_ada_trt.py`） | 直接面向端侧、B580 与 Ada 推理引擎定型，收敛更稳 |
 
 > `train.py` 新建模型默认启用每头 Q/K RMS 归一化（`--qk_norm`），可用 `--no-qk_norm` 关闭。续训沿用检查点配置，旧检查点缺少该字段时保持关闭。
 
@@ -87,8 +87,8 @@ flowchart TB
     EMB --> ENC["DeepThinEncoder: 10-12x ThinEncoderLayer (可选每 2 层权重共享)"]
 
     subgraph ENCDETAIL["ThinEncoderLayer 核心算子"]
-        E1["Pre-RMSNorm -> MultiHeadAttention (n_heads=8, d_head=32, RoPE)"]
-        E2["Pre-RMSNorm -> SwiGLU FFN (d_ff=512) + DeepNorm 残差缩放"]
+        E1["Pre-RMSNorm -> MHA (n_heads=8, d_head=32, QK-Norm 可学习增益, RoPE)"]
+        E2["Pre-RMSNorm -> SwiGLU FFN (d_ff=512) + DeepNorm 残差缩放 + 逐层 padding 归零"]
         E1 --> E2
     end
 
@@ -99,7 +99,7 @@ flowchart TB
     MEM --> B2["分支 B: 1-Step CTC (极致并行吞吐)"]
     MEM --> B3["分支 C: 2-Step CTC-Refine (并行草稿 + 条件精修)"]
 
-    B1 --> B1D["单层自回归 SSRU + Cross-Attn + Shortlist 投影 (K=64-256)"]
+    B1 --> B1D["单层自回归 SSRU (平滑更新 + 残差缩放) + Cross-Attn + 归一化 Tied Head / Shortlist"]
     B2 --> B2D["2x 上采样投影 + 1L 双向薄层 + Shortlist (含 blank_id) -> CTC 折叠输出"]
     B3 --> B3D["Step 1: CTC 并行草稿 -> Step 2: 1L 双向条件精修 (支持 Shortlist, 含 blank_id)"]
 
@@ -140,7 +140,7 @@ flowchart TB
 
 ### 关键组件实测结论
 
-- **跨层权重共享（`--share_enc_layers`）**：10 层 Encoder 开启每 2 层共享后，`ssru` / `ctc` 参数量由 `11.54M` 压缩至 `8.26M`（预估 INT8 `7.88 MB`）；`ctc_refine` 参数量由 `12.33M`（`11.76 MB`）压缩至 `9.05M`（`8.63 MB`）。
+- **跨层权重共享（`--share_enc_layers`）**：10 层 Encoder 开启每 2 层共享后，`ssru` / `ctc` 参数量由 `11.54M` 压缩至 `8.26M`（预估 INT8 `7.88 MB`）；`ctc_refine` 参数量由 `12.33M`（`11.76 MB`）压缩至 `9.05M`（`8.63 MB`）。新共享模型默认保留每逻辑层独立 `RMSNorm`（`--unshared_enc_norms`，仅增 `2,560` 参数，无死参数）。
 - **Lexical Shortlist 离线压缩实测**（3,000 对双语 Zipf 合成语料，`top_k=24, global_top_k=48`）：Held-out Token 覆盖率 **`94.15%`**，平均句级候选表长度 `156.1 / 16384`，输出投影矩阵计算量压缩 **`105.0×`**。
 - **三路解码器 QAT 冒烟收敛实测**（`d=128, 6L Enc + 1L Dec`，合成短语重排任务）：
   - `ssru`（含 EMA + Checkpoint 续训 + 44 层 per-channel INT8 QAT）：Loss `4.74 → 3.74`
@@ -353,7 +353,18 @@ colab run --gpu T4 train.py -- \
 - 429k 和 v2.1 的 4080 脚本默认使用 4096 的预算。可设 `MAX_TOKENS=0` 恢复每批 128 句。v2.1 的 Stage 1、2a、可选 2b 峰值学习率依次为 `5e-4`、`3e-4`、`1e-4`。
 - 训练日志包含有效目标 token 数、最大绝对 logit 和裁剪前的梯度范数。非有限 loss 会立即中止训练。遇到非有限梯度时会丢弃整次累积，保持模型、优化器、EMA 和调度步数不变。指定 `--save_dir` 后可在其中查看最近的 `failure_forensics.pt`。
 
-CPU 回归测试可运行 `python3 -m unittest discover -s tests -v`，无需下载语料。
+CPU 回归测试可运行 `python3 -m unittest discover -s tests -v`（共 26 项测试），无需下载语料。
+
+| 核心训练/稳定化开关 | 默认值（新模型） | 作用与兼容说明 |
+| :--- | :---: | :--- |
+| `--qk_norm` / `--learnable_qk` | 开启 / 开启 | 每头 Q/K RMS 归一化与可学习 Q 增益（`[0.25, 4]`，不衰减）；旧检查点缺失时默认关闭 |
+| `--rms_tied_head` | 开启 | FP32 行归一化绑定输出头 + 共享标量温度（不衰减） |
+| `--ssru_soft_bound` / `--decoder_res_scale` | 开启 / 开启 | SSRU 候选平滑上界 `u / sqrt(1 + mean(u²))` 与解码器三支路 `1 / sqrt(3 * dec_layers)` 缩放 |
+| `--depth_scaled_init` / `--unshared_enc_norms` | 开启 / 开启 | 按分支深度缩放残差输出投影初始化；`--share_enc_layers` 下保留每逻辑层独立 `RMSNorm` |
+| `--max_tokens`（别名 `--max-tokens`） | `0`（4080 脚本 `4096`） | 按每侧填充位置动态分批，替代固定 `--batch_size` |
+| `--lr_schedule` / `--wsd_decay_ratio` | `cosine` / `0.2` | 支持 `wsd`（4080 脚本 `0.4`），搭配 `--encoder_lr_scale` / `--decoder_lr_scale` / `--embed_lr_scale` |
+| `--qat_per_token` / `--qat_start_ratio` / `--qat_act_start_ratio` | 开启 / `0.85` / 未设 | 逐 token 动态 `quint8` 激活伪量化；可选分阶段 Weight-only → Weight+Activation 切换 |
+| `--z_loss_weight` / `--health_gate_*` | `0.0` / 关闭 | 可选 FP32 logit Z-loss（验证集不计入）与早停健康闸门（触发写 `failure_forensics.pt`） |
 
 #### 可选：重配 v2.1 第二阶段语料
 
@@ -416,31 +427,44 @@ python3 export_b580.py --dry_run --share_enc_layers --output_dir work/b580_share
 ```text
 pan/
 ├── README.md                    # 项目总览、架构图、实测基准与一条龙快速上手
+├── README_BALANCED_429K.md      # 429k / v2.1 494k 零署名训练套件说明与配方
 ├── AGENT.md                     # 面向 AI 编程助手的仓库约定、契约与冒烟清单
 ├── requirements.txt             # Python 依赖（核心最小依赖 + 可选分词/语料/蒸馏/评测分组）
 ├── generate_seed_corpus.py      # 零署名多进程种子生成（UI/实体/对话/技术）与 PD 源编排、Stress Slices A/C 切分
 ├── prepare_corpus.py            # Q01-Q05 多进程 PD 严格清洗、古英语/OCR 过滤、去重、13-word/20-CJK 去污染与报告
+├── expand_pd_sources.py         # Public Domain / CC0 英文源语料流式拉取与去污染扩增
+├── align_bilingual.py           # 双语平行句对齐工具
+├── filter_with_llm.py           # 本地 vLLM 批量 LLM-as-a-Judge 语料精筛
 ├── train_spm.py                 # 16k 双语共享 SentencePiece 词表训练与 NMTConfig ID 契约校验
 ├── distill_pipeline.py          # OpenAI 兼容多句 JSON Batch 蒸馏、Q06-Q12 校验、断点续传与零依赖 chrf_mbr 重排
-├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / SSRU / CTC / 2-Step / QATLinear）
-├── scripts/build_paired_stage2.py  # 第二阶段主组、扩容组和等长对照组
-├── train.py                     # 训练与 QAT 入口（AMP、长度分桶、EMA、Checkpoint 续训）
-├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200 离线隔离评测、动态 INT8 batch=1）
+├── model.py                     # DeepThinNMT 核心实现（ThinEncoderLayer / encoder_norms / SSRU / CTC / 2-Step / QATLinear）
+├── train.py                     # 训练与 QAT 入口（AMP、--max_tokens、WSD、分阶段 QAT、Z-loss、健康闸门、EMA、续训）
+├── eval.py                      # 统一评测入口（BLEU/chrF++/COMET、FLORES-200、--fast_decode、动态 INT8 batch=1）
 ├── shortlist_and_quant.py       # 词法对齐 Shortlist 构建、动态 INT8 量化与多深度 batch=1 测速
 ├── export_b580.py               # Intel Arc B580 静态 W8A8 校准导出、18 MiB L2 驻留审计与 OpenVINO 参考
+├── export_ada_trt.py            # NVIDIA Ada Lovelace (4070M/4080) 静态 W8A8/FP8 导出与 L2 持久化钉扎审计
+├── ada_ssru_smem.py             # Triton SMEM 融合 1L-SSRU 解码器（供 Ada 推理与 eval.py --fast_decode）
+├── bench_ada_smem.py            # Ada SMEM-Fused Triton + CUDA Graph + L2 Pinning 吞吐基准
+├── bench_gpu_l2.py              # GPU L2 工作集驻留测算与分模块参数校验
 ├── run_ab_experiment.sh         # 三路解码器 A/B/C 淘汰赛一键编排脚本（--smoke 与正式 Colab 模式）
 ├── pan_phase2_colab.ipynb       # Phase 2 Colab GPU 训练、蒸馏与 FLORES-200 评测交互手册
 ├── deep_thin_nmt_poc.py         # 单文件零依赖 PoC（合成重排收敛验证 + INT8 延迟对比）
+├── scripts/                     # 429k / v2.1 两阶段训练脚本、词表/Shortlist 构建与 Stage 2 配比生成器
+├── autodl_4080/                 # AutoDL RTX 4080 环境、基准、97k 训练、共享层消融、扩增与 LLM 精筛脚本 (00–05)
+├── tests/                       # CPU 回归测试（test_training_stability.py / test_paired_stage2.py）
 └── docs/
     ├── STAGE2_MIXES.md          # 第二阶段配比、复现和训练预算
     ├── ARCHITECTURE.md          # 深瘦编码器、CPU 微架构分析、解码器选型、PD/CC0 合规与蒸馏/QAT 设计
-    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM 与 B580 引擎）
+    └── ROADMAP.md               # Phase 1–4 分阶段研发路线图（直至原生 Go/C++/WASM、B580 与 Ada 引擎）
 ```
 
 ## 延伸文档与协作
 
 - **深度架构与硬件微架构分析**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 详述 GEMM vs GEMV、L2 Cache 驻留、4 核 CPU 线程同步开销、PD/CC0 数据合规策略及为何放弃多步扩散解码。
 - **分阶段研发路线图（Phase 1–4）**：[docs/ROADMAP.md](docs/ROADMAP.md) — 从 PyTorch 验证、零署名 PD/CC0 蒸馏到原生 Go/C++/WASM 端侧推理引擎与 Intel Arc B580 的里程碑规划。
+- **第二阶段配比与复现指南**：[docs/STAGE2_MIXES.md](docs/STAGE2_MIXES.md) — 固定输入 SHA-256、采样隔离规则与等长对照训练预算。
+- **429k / v2.1 494k 训练套件指南**：[README_BALANCED_429K.md](README_BALANCED_429K.md) — 均衡 429k 与两阶段 v2.1 数据集构成、监控切片及 4080 一键训练配方对比。
+- **AutoDL RTX 4080 操作指南**：[autodl_4080/README_AUTODL_4080.md](autodl_4080/README_AUTODL_4080.md) — Triton SMEM 基准、97k 收敛训练、共享层消融、vLLM 语料扩增与精筛。
 - **AI 协作与开发约定**：[AGENT.md](AGENT.md) — 供 Coding Agent 快速掌握仓库模块职责、验证命令与修改约束。
 
 ## 许可证

@@ -1,6 +1,6 @@
 # Pan 研发路线图（Roadmap）
 
-> **文档版本**：v2.1（2026-12-20）｜**适用仓库**：`AvrovaDonz2026/pan`  
+> **文档版本**：v2.2（2027-01-01）｜**适用仓库**：`AvrovaDonz2026/pan`  
 > 本文档定义 Pan 从 CPU 架构验证、**Public Domain / CC0 / 自合成零署名语料管线** 到原生 SIMD 推理引擎与 Intel Arc B580 落地的四个演进阶段。每个阶段均设有**硬性定量验收闸门（Exit Criteria）**——覆盖隔离离线评测质量（`FLORES-200` / `WMT24++` `wmt22-comet-da` / chrF++）、INT8 体积红线与 4 核 CPU `batch=1` P50/P95 延迟——未达标不得进入下一阶段。
 
 ---
@@ -28,8 +28,12 @@ flowchart LR
 - [x] **单文件零依赖 PoC（`deep_thin_nmt_poc.py`）**：完成 Pre-RMSNorm + RoPE + SwiGLU + DeepNorm 10L 编码器，支持 `1L-SSRU` 与 `1-Step CTC` 一键对比。
 - [x] **零署名语料生成与 `Q01`–`Q05` 清洗管线**：完成 `generate_seed_corpus.py`（`--mvp_smoke --workers 4 --split_stress_eval` 实测 `7,500` 唯一行、`0.0925s` / `81,098.3 rows/s`，`train_seeds.jsonl` 与 Stress Slices A & C 间 `0` SHA-256 重叠）与 `prepare_corpus.py`（`Q01`–`Q05`、`--strict_pd_only --workers 4 --decontam_files --report_json` 实测保留 `6,105/6,500` 条、`0.2817s` / `23,077.99 rows/s`）。
 - [x] **模块化生产骨架**：完成 `model.py`（含 `ssru`/`ctc`/`ctc_refine`、`share_enc_layers`、Per-Channel STE `QATLinear`）、`train.py`、`distill_pipeline.py`（多句 JSON 批蒸馏 `--batch_sentences 16 --reasoning_effort low` + `Q06`–`Q12` 校验 `--check_must_preserve --decontam_files --report_json` + 商用零依赖 `--scorer chrf_mbr` + JSONL 断点续传）与 `shortlist_and_quant.py`。
+- [x] **训练稳定性加固与 CPU 回归测试（`c08b9f7` / `2c4a84d` / `3621c41`）**：落地 FP32 `SSRU`/RoPE/CE、SSRU 平滑上界与解码器残差缩放、归一化 Tied Head 与可学习 QK 增益、深度缩放输出初始化（`--depth_scaled_init`）、共享编码器独立每层 `RMSNorm`（`--unshared_enc_norms`）、逐 token 与分阶段 QAT（`--qat_act_start_ratio`）、WSD 调度与分模块 LR 倍率、`--max_tokens` 动态分批、可选 FP32 Z-loss（`--z_loss_weight`）、早停健康闸门（`--health_gate_*`）、`N_emb`/`N_enc`/`N_dec` 参数拆分与 `failure_forensics.pt` 诊断落盘；26 项 CPU 回归测试全部通过（待 GPU 实跑验证）。
 - [x] **Intel Arc B580 静态 W8A8 导出与 `18 MiB` L2 驻留审计（`export_b580.py`, commit `31adba9`）**：非共享 `10L+1L` = **`11.188 MiB`**（`8x64` / `16x64`，cosine sim `0.999531`）；`--share_enc_layers` = **`8.009 MiB`**（最高 `32x64`，cosine sim `0.998815`）。
+- [x] **NVIDIA Ada Lovelace 加速与导出工具链**：完成 `ada_ssru_smem.py`、`export_ada_trt.py`、`bench_ada_smem.py`、`bench_gpu_l2.py`、`eval.py --fast_decode` 与 `autodl_4080/` 基准/训练/扩增/精筛脚本。
+- [x] **429k / v2.1 494k 零署名语料包、`mix-v1` 基线与可复现 Stage 2 配比**：完成 `scripts/rebuild_balanced_mix.py`、`scripts/rebuild_v2_two_stage.py`、`scripts/build_stage2_mix.py`、`scripts/build_paired_stage2.py` 及 `docs/STAGE2_MIXES.md`；已发布 `mix-v1` 基线（FLORES-200 dev BLEU 18.02 / chrF++ 13.07）。
 - [x] **沙盒 CPU 冒烟与基线测速**：已在 Intel Xeon Platinum 8481C（2 逻辑核）完成 6L–12L 动态 INT8 测速、Lexical Shortlist 压缩验证（覆盖率 `94.15%`，投影计算量压缩 `105.0×`）及三分支零 NaN 收敛验证，结果回填至 `README.md`。
+- [ ] **新架构完整 GPU 长训稳定性与内核对齐验证（Issue `#1` / `#2`）**：在 RTX 4080 上从全新 Stage 1 跑通 Stage 1 → Stage 2 + QAT 过渡，追踪 `loss`、`grad_norm`、`max_abs_logit` 与有效 token 数，并核对 CUDA/Triton 数值等价与 4 核 CPU 吞吐回归。
 - [ ] **Colab CLI 一键训练冒烟**：在 Colab 免费 T4 上验证 `pan_phase2_colab.ipynb`（`USE_ZERO_ATTRIB_PD = True`）、`train.py --fp16` 与 `distill_pipeline.py --model glm-5.3-flash --reasoning_effort low --scorer chrf_mbr` 端到端链路畅通。
 
 ### 定量验收闸门（Gate 1）
@@ -75,7 +79,7 @@ flowchart LR
 **核心目标**：通过 QAT 尾段微调消除量化精度折损，完成词法 Shortlist 极致调优，探索 `W4A8` 超轻量边界，并量产首批 6 个标准语对模型包。
 
 ### 关键交付物
-- **QAT 生产定型权重**：对 Phase 2 胜出拓扑执行最后 `10–15%` 步数 Per-Channel Weight INT8 QAT 微调，压制 SwiGLU 激活离群值。
+- **QAT 生产定型权重**：对 Phase 2 胜出拓扑执行最后 `10–15%` 步数 Per-Channel 权重 INT8 + 逐 token 动态 `quint8` 激活 QAT（`--qat_per_token`，可选 `--qat_act_start_ratio` 从 Weight-only 平滑过渡至 Weight+Activation），压制 SwiGLU 激活离群值。
 - **紧凑二进制词法 Shortlist**：结合 `eflomal` / `fast_align` 词对齐与教师注意力先验生成短列表，完成 `K=64 / 128 / 256` 质量-延迟扫描，默认锁定 `K=128` 零掉点配置。
 - **W4A8（Group-wise INT4）压缩探索**：验证 `group_size=32/64` INT4 权重 + INT8 激活，探索将完整单语对压缩至 **`6–8 MB`**（适配移动端/MCU）。
 - **首批 6 语对标准化发布**：`en-zh`、`zh-en`、`en-ja`、`ja-en`、`en-de`、`en-fr`，附完整 FLORES-200 评测卡与 SHA-256 校验清单。
@@ -101,7 +105,7 @@ flowchart LR
 | 段偏移 / 区域 | 对齐要求 | 二进制结构与字段约定 |
 | :--- | :---: | :--- |
 | **1. Fixed Header (64 B)** | `64 B` | `magic[8] = "PAN1\0\0\0\0"`、`format_ver (u32)`、`flags (u32, 含 W8A8_PER_CH / W4A8_G32 / TIED_EMB / SHARE_ENC)`、`n_tensors (u32)`、`config_offset/len (u64)`、`spm_offset/len (u64)`、`shortlist_offset/len (u64)`、`tensor_dir_offset (u64)`、`header_crc32 (u32)` |
-| **2. Model Config JSON** | `64 B` | 完整序列化 `NMTConfig`（`vocab_size`, `d_model`, `n_heads`, `d_ff`, `enc_layers`, `dec_layers`, `decoder_type`, `share_enc_layers`, `ctc_upsample`, `ctc_refine_layers`, `rope_base`, `pad_id`, `bos_id`, `eos_id`, `unk_id`） |
+| **2. Model Config JSON** | `64 B` | 完整序列化 `NMTConfig`（含 `vocab_size`, `d_model`, `n_heads`, `d_ff`, `enc_layers`, `dec_layers`, `decoder_type`, `share_enc_layers`, `ctc_upsample`, `ctc_refine_layers`, `rope_base`, `pad_id`, `bos_id`, `eos_id`, `unk_id`, 以及 `qk_norm`, `learnable_qk`, `rms_tied_head`, `ssru_soft_bound`, `decoder_res_scale`, `depth_scaled_init`, `unshared_enc_norms`, `qat_per_token`） |
 | **3. Embedded SentencePiece** | `64 B` | 原始 SentencePiece `.model` 二进制流，支持单文件离线加载，无需外部词表路径依赖 |
 | **4. Compressed Shortlist** | `64 B` | CSR 紧凑结构：`global_top_k (u16[G])` + `row_offsets (u32[V+1])` + `col_ids (u16[NNZ])`，推理时按源句去重合并并 64-对齐裁剪至 `K` |
 | **5. Tensor Directory** | `64 B` | 每条记录含：`name_hash / name`、`dtype`（`INT8_SYM_CH` / `INT4_G32` / `FP32`）、`ndim`、`shape[4]`、`data_offset`、`scale_offset`、`nbytes` |
@@ -110,7 +114,7 @@ flowchart LR
 #### 数值与量化契约（跨引擎一致性核心）
 1. **Per-Channel 对称 INT8 权重**：严格对齐 `model.py` 中 `fake_quant_per_channel_int8` 定义——每输出通道存 `int8[out, in]`（范围 `[-127, 127]`）与对应 `fp32[out]` 的 `scale = max(|W_row|) / 127.0`；反量化公式为 $\hat{W}_{i,j} = q_{i,j} \cdot \text{scale}_i$。
 2. **Tied Embedding 单份存储**：仅存储一份 `embed.weight`（Per-Row INT8 + `fp32[V]` scales），同时服务于输入查表、全词表 `lm_head` 以及 Shortlist 子矩阵 gather。
-3. **FP32 保护张量**：所有 `RMSNorm.weight`、`SSRU.proj.bias` 均以原始 `FP32` 存储；RoPE 三角表由引擎按 `rope_base` 启动时预计算，不占文件体积。
+3. **FP32 保护张量**：所有 `RMSNorm.weight`（含 `unshared_enc_norms=True` 时的 `encoder_norms`）、`SSRU.proj.bias` 与可学习 QK 增益 `addr_scale` 均以原始 `FP32` 存储；开启 `rms_tied_head` 时，`logit_scale / ‖E[i]‖₂` 离线折叠进输出行缩放系数；RoPE 三角表由引擎按 `rope_base` 启动时预计算，不占文件体积。
 4. **ISA 微核重排策略**：`.pan` 磁盘格式保持平台无关的行主序（Row-Major），由各原生引擎在加载阶段（`< 10 ms`）一次性按目标微核完成内存重排（如 x86 AVX-512 `VNNI vpdpbusd` 4-byte 分组、ARM64 `I8MM SMMLA` `2×8×2` 分块、WASM `i32x4.dot_i16x8_s`），兼顾单文件分发与峰值 SIMD 利用率。
 
 ### 4.2 目标原生推理引擎交付物

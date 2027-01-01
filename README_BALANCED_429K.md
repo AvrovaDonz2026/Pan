@@ -2,7 +2,7 @@
 
 严格零署名（CC0-1.0 / 美国联邦公有领域 / 过保公有领域）均衡版 Pan Edge NMT（`10L+1L Unshared SSRU, d=256, n_heads=4, d_ff=512, V=16,384, k=512 shortlist`）完整训练与评测套件。
 
-> **v2.1 package:** `data/train_v2_stage1_lex_warmup.tsv` (395k lexical warm-up rows) and `data/train_v2_stage2_natural.tsv` (380k natural-sentence rows), built from a 494,305-pair source pool. The v2.1 tokenizer and shortlist are `data/pan_16k_v2.model` and `data/shortlist_k512_v2.json`. Run both stages and the 5+3 evaluations with `bash scripts/train_v2_two_stage_4080.sh`. Stage 1 enables `--qk_norm` to prevent the cross-attention saturation observed in earlier runs; Stage 2 resumes that checkpoint and inherits the setting.
+> **v2.1 package:** `data/train_v2_stage1_lex_warmup.tsv` (395k lexical warm-up rows) and `data/train_v2_stage2_natural.tsv` (380k natural-sentence rows), built from a 494,305-pair source pool. The v2.1 tokenizer and shortlist are `data/pan_16k_v2.model` and `data/shortlist_k512_v2.json`. Run both stages and the 5+3 evaluations with `bash scripts/train_v2_two_stage_4080.sh`. Both 4080 scripts use `--max_tokens "${MAX_TOKENS:-4096}"`, `--lr_schedule wsd --wsd_decay_ratio 0.4 --decoder_lr_scale 0.5`, delayed per-token QAT (`--qat_start_ratio 0.90`; Stage 2 anneal / low-LR polish from step 0), and the new model stability defaults (`qk_norm`, `learnable_qk`, `rms_tied_head`, `ssru_soft_bound`, `decoder_res_scale`, `depth_scaled_init`, `qat_per_token`). When rebuilding Stage 2 TSVs, `scripts/rebuild_v2_two_stage.py` also filters leaked LLM edit-instruction targets via `is_edit_instruction_leak()`.
 
 ## 1. 数据集构成（零泄漏去重后总池 427,504 行）
 
@@ -41,7 +41,17 @@
 
 ## 5. AutoDL / RTX 4080 一键开训
 
-Stage 1 使用每头 Q/K RMS 归一化（`--qk_norm`）限制注意力分数幅度，峰值学习率 `5e-4`。Stage 2 继承检查点的模型配置，以 `1e-4` 峰值学习率退火。旧检查点默认不启用 Q/K 归一化；要使用新配置请从头训练。
+Stage 1 uses `--max_tokens "${MAX_TOKENS:-4096}"` (set `MAX_TOKENS=0` for fixed `batch_size=128`), WSD (`--wsd_decay_ratio 0.4`), `--decoder_lr_scale 0.5`, `--qat_start_ratio 0.90`, and the new stability defaults (`--qk_norm`, `--learnable_qk`, `--rms_tied_head`, `--ssru_soft_bound`, `--decoder_res_scale`, `--depth_scaled_init`, `--qat_per_token`), with peak LR `5e-4`. Stage 2 inherits the checkpoint's model config and anneals at peak LR `1e-4` with QAT enabled from step 0. Legacy checkpoints without those fields preserve their original equations; start from a fresh Stage 1 to test the new architecture.
+
+| 脚本 / 阶段 | 步数 | 峰值 LR | 预算与调度 | QAT 起点 |
+| :--- | :---: | :---: | :--- | :---: |
+| `scripts/train_balanced_429k_4080.sh` Stage 1 | `25,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
+| `scripts/train_balanced_429k_4080.sh` Stage 2 (`RUN_STAGE2_ANNEAL=1`) | `5,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
+| `scripts/train_v2_two_stage_4080.sh` Stage 1 (`lex_warmup`) | `6,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | 关闭 |
+| `scripts/train_v2_two_stage_4080.sh` Stage 2a (`natural`) | `24,000` | `3e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
+| `scripts/train_v2_two_stage_4080.sh` Stage 2b (`RUN_STAGE2B_POLISH=1`) | `4,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
+
+如需使用更新的配对第二阶段语料（`main` / `expanded` / `synthetic30`），见 [docs/STAGE2_MIXES.md](docs/STAGE2_MIXES.md)。
 
 ```bash
 tar -xzf pan-complete-project-429k.tar.gz
