@@ -39,19 +39,23 @@
 
 - `data/pan_16k_balanced.model` / `.vocab`：`V=16,384` Unigram SentencePiece（在 320k 均衡集上训练，`pad=0, bos=1, eos=2, unk=3`，4 项烟雾校验全过）
 - `data/shortlist_k512_balanced.json`：7,918 source entries，平均候选词表 `240.3 / 16384`（**68.2× LM-head 压缩**），held-out token 覆盖率 `79.28%`
-- 如需自定义重训：`bash scripts/build_spm_and_shortlist.sh`
+- **`v3` 干净 12k 词表与 Shortlist**：`data/pan_12k_v3.model` / `.vocab`（`V=12,288, character_coverage=0.9995, max_sentencepiece_length=12, --clean_vocab_noise`，基于纯自然句训练）+ `data/shortlist_k512_12k_v3.json`（`1,608.3 KB`, 5,626 source entries）；重建命令：`bash scripts/build_spm_and_shortlist_12k.sh`
+- 如需自定义重训旧版 16k：`bash scripts/build_spm_and_shortlist.sh`
 
 ## 5. GPU 一键开训
 
-Stage 1 uses `--max_tokens "${MAX_TOKENS:-4096}"` (set `MAX_TOKENS=0` for fixed `batch_size=128`), WSD (`--wsd_decay_ratio 0.4`), `--decoder_lr_scale 0.5`, `--qat_start_ratio 0.90`, and the new stability defaults (`--qk_norm`, `--learnable_qk`, `--rms_tied_head`, `--ssru_soft_bound`, `--decoder_res_scale`, `--depth_scaled_init`, `--qat_per_token`), with peak LR `5e-4`. Stage 2 inherits the checkpoint's model config and anneals at peak LR `1e-4` with QAT enabled from step 0. Legacy checkpoints without those fields preserve their original equations; start from a fresh Stage 1 to test the new architecture.
+Stage 1 默认使用 `--max_tokens "${MAX_TOKENS:-4096}"`（设 `MAX_TOKENS=0` 恢复固定 `batch_size=128`）、WSD（`--wsd_decay_ratio 0.4`）、`--decoder_lr_scale 0.5`、`--qat_start_ratio 0.90` 与新版稳定化默认开关（`--qk_norm`、`--learnable_qk`、`--rms_tied_head`、`--ssru_soft_bound`、`--decoder_res_scale`、`--depth_scaled_init`、`--qat_per_token`），峰值学习率 `5e-4`。Stage 2 继承检查点模型配置并在 `1e-4` 下退火（第 0 步即开启 QAT）。缺少这些字段的旧检查点保留原有计算公式；验证新架构（或 `v3` `V=12,288 + d_ff=768`）请从全新 Stage 1 启动。
 
-| 脚本 / 阶段 | 步数 | 峰值 LR | 预算与调度 | QAT 起点 |
-| :--- | :---: | :---: | :--- | :---: |
-| `scripts/train_balanced_429k_4080.sh` Stage 1 | `25,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
-| `scripts/train_balanced_429k_4080.sh` Stage 2 (`RUN_STAGE2_ANNEAL=1`) | `5,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
-| `scripts/train_v2_two_stage_4080.sh` Stage 1 (`lex_warmup`) | `6,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | 关闭 |
-| `scripts/train_v2_two_stage_4080.sh` Stage 2a (`natural`) | `24,000` | `3e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
-| `scripts/train_v2_two_stage_4080.sh` Stage 2b (`RUN_STAGE2B_POLISH=1`) | `4,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
+| 脚本 / 阶段 | 规格 (`V` / `d_ff`) | 步数 | 峰值 LR | 预算与调度 | QAT 起点 |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| `scripts/train_balanced_429k_4080.sh` Stage 1 | `16k` / `512` | `25,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
+| `scripts/train_balanced_429k_4080.sh` Stage 2 (`RUN_STAGE2_ANNEAL=1`) | `16k` / `512` | `5,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
+| `scripts/train_v2_two_stage_4080.sh` Stage 1 (`lex_warmup`) | `16k` / `512` | `6,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | 关闭 |
+| `scripts/train_v2_two_stage_4080.sh` Stage 2a (`natural`) | `16k` / `512` | `24,000` | `3e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
+| `scripts/train_v2_two_stage_4080.sh` Stage 2b (`RUN_STAGE2B_POLISH=1`) | `16k` / `512` | `4,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
+| `scripts/train_v3_12k_dff768.sh` Stage 1 (`lex_warmup`) | **`12k` / `768`** | `6,000` | `5e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | 关闭 |
+| `scripts/train_v3_12k_dff768.sh` Stage 2a (`natural`) | **`12k` / `768`** | `24,000` | `3e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.90` |
+| `scripts/train_v3_12k_dff768.sh` Stage 2b (`RUN_STAGE2B_POLISH=1`) | **`12k` / `768`** | `4,000` | `1e-4` | `MAX_TOKENS=4096` / WSD `0.4` / Dec `0.5×` | `0.0` |
 
 如需使用更新的配对第二阶段语料（`main` / `expanded` / `synthetic30`），见 [docs/STAGE2_MIXES.md](docs/STAGE2_MIXES.md)。
 
@@ -60,9 +64,12 @@ tar -xzf pan-complete-project-429k.tar.gz
 cd pan
 pip install -r requirements.txt
 
-# 仅跑 Stage 1（25k steps）+ 5+3 切片自动评测：
+# 仅跑 429k Stage 1（25k steps）+ 5+3 切片自动评测：
 bash scripts/train_balanced_429k_4080.sh
 
-# 或启用 Stage 1 + Stage 2 退火微调（25k + 5k steps）：
+# 或启用 429k Stage 1 + Stage 2 退火微调（25k + 5k steps）：
 RUN_STAGE2_ANNEAL=1 bash scripts/train_balanced_429k_4080.sh
+
+# 或启动 v3（V=12,288 干净词表 + d_ff=768）两阶段训练：
+EXTRA_TRAIN_ARGS="--compile" bash scripts/train_v3_12k_dff768.sh
 ```

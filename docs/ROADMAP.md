@@ -1,6 +1,6 @@
 # Pan 研发路线图（Roadmap）
 
-> **文档版本**：v2.2（2027-01-01）｜**适用仓库**：`AvrovaDonz2026/pan`  
+> **文档版本**：v2.3（2027-01-01）｜**适用仓库**：`AvrovaDonz2026/pan`  
 > 本文档定义 Pan 从 CPU 架构验证、**Public Domain / CC0 / 自合成零署名语料管线** 到原生 SIMD 推理引擎落地的四个演进阶段。每个阶段均设有**硬性定量验收闸门（Exit Criteria）**——覆盖隔离离线评测质量（`FLORES-200` / `WMT24++` `wmt22-comet-da` / chrF++）、INT8 体积红线与 4 核 CPU `batch=1` P50/P95 延迟——未达标不得进入下一阶段。
 
 ---
@@ -28,7 +28,9 @@ flowchart LR
 - [x] **单文件零依赖 PoC（`deep_thin_nmt_poc.py`）**：完成 Pre-RMSNorm + RoPE + SwiGLU + DeepNorm 10L 编码器，支持 `1L-SSRU` 与 `1-Step CTC` 一键对比。
 - [x] **零署名语料生成与 `Q01`–`Q05` 清洗管线**：完成 `generate_seed_corpus.py`（`--mvp_smoke --workers 4 --split_stress_eval` 实测 `7,500` 唯一行、`0.0925s` / `81,098.3 rows/s`，`train_seeds.jsonl` 与 Stress Slices A & C 间 `0` SHA-256 重叠）与 `prepare_corpus.py`（`Q01`–`Q05`、`--strict_pd_only --workers 4 --decontam_files --report_json` 实测保留 `6,105/6,500` 条、`0.2817s` / `23,077.99 rows/s`）。
 - [x] **模块化生产骨架**：完成 `model.py`（含 `ssru`/`ctc`/`ctc_refine`、`share_enc_layers`、Per-Channel STE `QATLinear`）、`train.py`、`distill_pipeline.py`（多句 JSON 批蒸馏 `--batch_sentences 16 --reasoning_effort low` + `Q06`–`Q12` 校验 `--check_must_preserve --decontam_files --report_json` + 商用零依赖 `--scorer chrf_mbr` + JSONL 断点续传）与 `shortlist_and_quant.py`。
-- [x] **训练稳定性加固与 CPU 回归测试（`c08b9f7` / `2c4a84d` / `3621c41`）**：落地 FP32 `SSRU`/RoPE/CE、SSRU 平滑上界与解码器残差缩放、归一化 Tied Head 与可学习 QK 增益、深度缩放输出初始化（`--depth_scaled_init`）、共享编码器独立每层 `RMSNorm`（`--unshared_enc_norms`）、逐 token 与分阶段 QAT（`--qat_act_start_ratio`）、WSD 调度与分模块 LR 倍率、`--max_tokens` 动态分批、可选 FP32 Z-loss（`--z_loss_weight`）、早停健康闸门（`--health_gate_*`）、`N_emb`/`N_enc`/`N_dec` 参数拆分与 `failure_forensics.pt` 诊断落盘；26 项 CPU 回归测试全部通过（待 GPU 实跑验证）。
+- [x] **训练稳定性加固与 CPU 回归测试（`c08b9f7` / `2c4a84d` / `3621c41`）**：落地 FP32 `SSRU`/RoPE/CE、SSRU 平滑上界与解码器残差缩放、归一化 Tied Head 与可学习 QK 增益、深度缩放输出初始化（`--depth_scaled_init`）、共享编码器独立每层 `RMSNorm`（`--unshared_enc_norms`）、逐 token 与分阶段 QAT（`--qat_act_start_ratio`）、WSD 调度与分模块 LR 倍率、`--max_tokens` 动态分批、可选 FP32 Z-loss（`--z_loss_weight`）、早停健康闸门（`--health_gate_*`）、`N_emb`/`N_enc`/`N_dec` 参数拆分与 `failure_forensics.pt` 诊断落盘。
+- [x] **核心算子融合与仓库清理（`ae0fe4c` / `e04dfec`）**：`F.rms_norm` 融合、CUDA Triton / CPU Hillis-Steele 并行 SSRU 扫描（CPU `B=16, T=192` 前后向 **`10.0×` 加速**）、`--compile`、`B=1` 向量 GEMV 与分桶 FP16 编码 CUDA Graph，清理未使用的 B580 / TRT 导出脚本。
+- [x] **干净 `V=12,288` 词表 + `d_ff=768`（`v3`）配方（`729c3c3`）**：升级 `train_spm.py` 清洗与 `--audit_vocab`、构建 `pan_12k_v3`（`character_coverage=0.9995, max_sentencepiece_length=12`）与 `shortlist_k512_12k_v3.json`（`1,608.3 KB`）、新增 `scripts/train_v3_12k_dff768.sh`（`12.66M / 12.07 MiB` INT8，11 层 SwiGLU FFN `+50%`）、参数化 `bench_gpu_l2.py`；**34 项 CPU 回归测试全部通过**（`tests/test_training_stability.py` / `test_paired_stage2.py` / `test_train_spm.py`）。
 - [x] **CUDA Triton 融合解码与基准工具链**：完成 `ada_ssru_smem.py`、`bench_ada_smem.py`、`bench_gpu_l2.py` 与 `eval.py --fast_decode`。
 - [x] **429k / v2.1 494k 零署名语料包、`mix-v1` 基线与可复现 Stage 2 配比**：完成 `scripts/rebuild_balanced_mix.py`、`scripts/rebuild_v2_two_stage.py`、`scripts/build_stage2_mix.py`、`scripts/build_paired_stage2.py` 及 `docs/STAGE2_MIXES.md`；已发布 `mix-v1` 基线（FLORES-200 dev BLEU 18.02 / chrF++ 13.07）。
 - [x] **沙盒 CPU 冒烟与基线测速**：已在 Intel Xeon Platinum 8481C（2 逻辑核）完成 6L–12L 动态 INT8 测速、Lexical Shortlist 压缩验证（覆盖率 `94.15%`，投影计算量压缩 `105.0×`）及三分支零 NaN 收敛验证，结果回填至 `README.md`。
@@ -40,7 +42,7 @@ flowchart LR
 | 验收维度 | 硬性指标 | 当前状态 / 实测值 |
 | :--- | :--- | :--- |
 | **训练稳定性** | 合成语序重排任务下 `ssru`、`ctc`、`ctc_refine`（含 `--qat`）全部零 NaN 稳定收敛 | **已达标**（Loss 稳定下降：`ssru 4.74→3.74`、`ctc 6.58→4.89`、`ctc_refine 13.24→9.76`） |
-| **INT8 体积红线** | 生产词表 `V=16,384` 下，`10L-SSRU` / `10L-CTC` 预估 INT8 体积 `<= 14.0 MB`（共享层模式 `<= 9.0 MB`） | **已达标**（`11.01 MiB`；开启 `share_enc_layers` 后 `7.88 MiB`） |
+| **INT8 体积红线** | `10L-SSRU` / `10L-CTC` 预估 INT8 体积 `<= 14.0 MB`（共享层模式 `<= 9.0 MB`） | **已达标**（`v2.1 16k/512`: `11.01 MiB`；`v3 12k/768`: `12.07 MiB`；共享层: `7.88 MiB`） |
 | **CPU `batch=1` 基线** | PyTorch Dynamic INT8 参考实现（`src=24→24`）吞吐 `> 1,000 tok/s`（P50 `< 24 ms`） | **已达标**（2 核沙盒实测：`10L-SSRU 13.98 ms / 1,717 tok/s`，`10L-CTC 8.01 ms / 2,997 tok/s`） |
 
 ---
@@ -50,11 +52,9 @@ flowchart LR
 **核心目标**：在真实语对（首发 `En↔Zh`，随后扩展 `En↔Ja` / `En↔De`）上基于 **Public Domain / CC0 / 自合成零署名语料** 构建 `2M–5M` 高纯度 LLM 蒸馏语料，在统一预算与隔离离线评测协议下完成三种解码器的科学 A/B 对比，锁定生产主力拓扑。
 
 ### 关键交付物
-- **商用零署名百万级蒸馏数据集**：
-  - 源语料白名单：US Federal Gov（`17 U.S.C. § 105`: SEC EDGAR、Federal Register、USPTO、Caselaw Access Project）、`PleIAs/common_corpus`（硬过滤 `Public Domain / CC0`）、Harvard `institutional-books-hl`（PD）、PRC Copyright Law Art. 5 法律法规/官方文件，以及 `generate_seed_corpus.py` 自合成现代对话 / UI 字符串 / 数值模板。
-  - 清洗与蒸馏：经 `prepare_corpus.py`（`Q01`–`Q05`, `--strict_pd_only`）清洗去污后，使用 `GLM-5.3-Flash`（`--batch_sentences 16 --reasoning_effort low`）与/或本地 vLLM `Gemma 4 12B/26B` 合成 `2M–5M` 候选池，经 `distill_pipeline.py`（`Q06`–`Q12`, `--check_must_preserve`, **`--scorer chrf_mbr`**）提纯，**严禁使用 `wmt22-cometkiwi-da`（`CC-BY-NC-SA` 非商用）**。
-  - 评测隔离：`FLORES-200` 与 `WMT24++` 严格隔离为内部离线评测集（13-word / 20-CJK-char n-gram 去污染）。
-  - 词表训练：基于蒸馏平行语料训练专属 SentencePiece Unigram 词表（对照 `V=16,384` 与 `V=32,768`）。
+- **商用零署名百万级蒸馏数据集**（完整合规白名单与命令见 [docs/DISTILLATION_AND_DATA.md](DISTILLATION_AND_DATA.md) 与 [docs/ARCHITECTURE.md §3.1](ARCHITECTURE.md)）：
+  - 源语料经 `prepare_corpus.py`（`Q01`–`Q05`, `--strict_pd_only`）清洗去污，使用 `GLM-5.3-Flash` / 本地 vLLM `Gemma 4 12B/26B` 合成并经 `distill_pipeline.py`（`--scorer chrf_mbr`）提纯（**严禁使用 `CC-BY-NC-SA` 的 `wmt22-cometkiwi-da`**）；`FLORES-200` / `WMT24++` 严格隔离。
+  - 词表对照：兼容 `v2.1`（`V=16,384, d_ff=512`）与新版 `v3`（干净 `V=12,288, d_ff=768`），视需求对照 `V=32,768`。
 - **统一 A/B 对照实验矩阵**（Colab L4/A100，`bf16` + 长度分桶）：
   1. `Pan-10L-1L-SSRU`（`d=256, d_ff=512`）
   2. `Pan-10L-1Step-CTC`（`2×` 上采样 + 1L 双向薄层）
