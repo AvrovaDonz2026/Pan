@@ -530,7 +530,7 @@ def compute_batch_loss(
     metrics: Dict[str, float] = {}
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
         if model.cfg.decoder_type == "ssru":
-            logits = model.forward_ssru(src, tgt_in, src_mask=src_mask)
+            logits = model(src, tgt_in, src_mask=src_mask)
             loss = F.cross_entropy(
                 logits.float().reshape(-1, logits.size(-1)),
                 tgt_out.reshape(-1),
@@ -542,7 +542,7 @@ def compute_batch_loss(
                 loss = loss + z_loss_weight * z_loss
                 metrics["z_loss"] = float(z_loss.detach().item())
         elif model.cfg.decoder_type == "ctc":
-            logits = model.forward_ctc(src, src_mask=src_mask)
+            logits = model(src, src_mask=src_mask)
             loss = compute_ctc_loss(
                 logits, tgt_raw, src_lens, tgt_lens, model.cfg.ctc_upsample, ctc_loss_fn, label_smoothing
             )
@@ -553,7 +553,7 @@ def compute_batch_loss(
                 loss = loss + z_loss_weight * z_loss
                 metrics["z_loss"] = float(z_loss.detach().item())
         elif model.cfg.decoder_type == "ctc_refine":
-            logits1, logits2 = model.forward_ctc_refine(src, src_mask=src_mask)
+            logits1, logits2 = model(src, src_mask=src_mask)
             loss1 = compute_ctc_loss(
                 logits1, tgt_raw, src_lens, tgt_lens, model.cfg.ctc_upsample, ctc_loss_fn, label_smoothing
             )
@@ -905,6 +905,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--bf16", action="store_true", help="Enable CPU BF16 autocast")
     p.add_argument("--no_amp", action="store_true", help="Disable AMP and force FP32")
+    p.add_argument("--compile", action="store_true", help="Compile DeepThinNMT with torch.compile for fused operator execution")
+    p.add_argument(
+        "--compile_mode",
+        choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+        default="default",
+        help="Mode passed to torch.compile when --compile is enabled",
+    )
     p.add_argument("--save_dir", type=str, default=None, help="Directory to save checkpoints (latest.pt / best.pt)")
     p.add_argument("--save_every", type=int, default=0, help="Save periodic checkpoint every N optimizer steps")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume from")
@@ -1254,6 +1261,9 @@ def main() -> None:
         )
 
     # 7. Training Loop
+    exec_model = torch.compile(model, mode=args.compile_mode) if args.compile else model
+    if args.compile:
+        print(f"[Compile] Enabled torch.compile(mode='{args.compile_mode}')")
     ctc_loss_fn = nn.CTCLoss(blank=cfg.pad_id, reduction="none")
     save_dir = Path(args.save_dir) if args.save_dir else None
     t_start = time.perf_counter()
@@ -1282,6 +1292,8 @@ def main() -> None:
                         and not args.qat_weight_only
                     )
                     n_qat = model.enable_qat(True, quantize_activations=act_now)
+                    if args.compile:
+                        exec_model = torch.compile(model, mode=args.compile_mode)
                     if ema is not None:
                         ema.sync_keys(model)
                     lr_now = scheduler.get_last_lr()[0]
@@ -1298,6 +1310,8 @@ def main() -> None:
                     and global_step >= qat_act_start_step
                 ):
                     n_qat = model.enable_qat(True, quantize_activations=True)
+                    if args.compile:
+                        exec_model = torch.compile(model, mode=args.compile_mode)
                     if ema is not None:
                         ema.sync_keys(model)
                     lr_now = scheduler.get_last_lr()[0]
@@ -1319,7 +1333,7 @@ def main() -> None:
             metrics = {"loss": 0.0}
             for batch, count in zip(window, counts):
                 loss, batch_metrics = compute_batch_loss(
-                    model, batch, device, ctc_loss_fn, args.label_smoothing, cur_refine_weight,
+                    exec_model, batch, device, ctc_loss_fn, args.label_smoothing, cur_refine_weight,
                     amp_enabled, amp_dtype, log_stats=log_step, z_loss_weight=args.z_loss_weight,
                 )
                 if not math.isfinite(batch_metrics["loss"]):
@@ -1435,7 +1449,7 @@ def main() -> None:
             if ema is not None:
                 ema.apply_shadow(model)
             val_loss = evaluate_loader(
-                model, valid_loader, device, ctc_loss_fn, args.label_smoothing,
+                exec_model, valid_loader, device, ctc_loss_fn, args.label_smoothing,
                 args.refine_loss_weight, amp_enabled, amp_dtype,
             )
             if ema is not None:

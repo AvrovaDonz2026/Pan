@@ -167,6 +167,202 @@ def unwrap_qat_modules(module: nn.Module) -> int:
 # 2. Core Modern Lightweight Building Blocks (RMSNorm, RoPE, SwiGLU, MHA, SSRU)
 # ---------------------------------------------------------------------------
 
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    _TRITON_SCAN_AVAILABLE = True
+except Exception:
+    _triton = None
+    _tl = None
+    _TRITON_SCAN_AVAILABLE = False
+
+
+if _TRITON_SCAN_AVAILABLE:
+    @_triton.jit
+    def _ssru_scan_fwd_kernel(
+        u_ptr, f_ptr, init_ptr, out_ptr, final_ptr,
+        T, D,
+        stride_ub, stride_ut,
+        stride_fb, stride_ft,
+        stride_ib,
+        stride_ob, stride_ot,
+        stride_sb,
+        HAS_INIT_STATE: _tl.constexpr,
+        BLOCK_D: _tl.constexpr,
+    ):
+        pid_b = _tl.program_id(0)
+        pid_d = _tl.program_id(1)
+        offs_d = pid_d * BLOCK_D + _tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        if HAS_INIT_STATE:
+            c = _tl.load(init_ptr + pid_b * stride_ib + offs_d, mask=mask_d, other=0.0).to(_tl.float32)
+        else:
+            c = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+        u_base = u_ptr + pid_b * stride_ub + offs_d
+        f_base = f_ptr + pid_b * stride_fb + offs_d
+        o_base = out_ptr + pid_b * stride_ob + offs_d
+        for t in range(T):
+            u_t = _tl.load(u_base + t * stride_ut, mask=mask_d, other=0.0).to(_tl.float32)
+            f_t = _tl.load(f_base + t * stride_ft, mask=mask_d, other=0.0).to(_tl.float32)
+            c = f_t * c + (1.0 - f_t) * u_t
+            _tl.store(o_base + t * stride_ot, c, mask=mask_d)
+        _tl.store(final_ptr + pid_b * stride_sb + offs_d, c, mask=mask_d)
+
+    @_triton.jit
+    def _ssru_scan_bwd_kernel(
+        u_ptr, f_ptr, init_ptr, out_ptr,
+        grad_out_ptr, grad_final_ptr,
+        grad_u_ptr, grad_f_ptr, grad_init_ptr,
+        T, D,
+        stride_ub, stride_ut,
+        stride_fb, stride_ft,
+        stride_ib,
+        stride_ob, stride_ot,
+        stride_gob, stride_got,
+        stride_gfb,
+        stride_gub, stride_gut,
+        stride_gfout_b, stride_gfout_t,
+        stride_gib,
+        HAS_INIT_STATE: _tl.constexpr,
+        HAS_GRAD_STATE: _tl.constexpr,
+        BLOCK_D: _tl.constexpr,
+    ):
+        pid_b = _tl.program_id(0)
+        pid_d = _tl.program_id(1)
+        offs_d = pid_d * BLOCK_D + _tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        if HAS_GRAD_STATE:
+            g_carry = _tl.load(grad_final_ptr + pid_b * stride_gfb + offs_d, mask=mask_d, other=0.0).to(_tl.float32)
+        else:
+            g_carry = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+        u_base = u_ptr + pid_b * stride_ub + offs_d
+        f_base = f_ptr + pid_b * stride_fb + offs_d
+        o_base = out_ptr + pid_b * stride_ob + offs_d
+        go_base = grad_out_ptr + pid_b * stride_gob + offs_d
+        gu_base = grad_u_ptr + pid_b * stride_gub + offs_d
+        gf_base = grad_f_ptr + pid_b * stride_gfout_b + offs_d
+        for idx in range(T):
+            t = T - 1 - idx
+            go_t = _tl.load(go_base + t * stride_got, mask=mask_d, other=0.0).to(_tl.float32)
+            g = go_t + g_carry
+            u_t = _tl.load(u_base + t * stride_ut, mask=mask_d, other=0.0).to(_tl.float32)
+            f_t = _tl.load(f_base + t * stride_ft, mask=mask_d, other=0.0).to(_tl.float32)
+            if t == 0:
+                if HAS_INIT_STATE:
+                    c_prev = _tl.load(init_ptr + pid_b * stride_ib + offs_d, mask=mask_d, other=0.0).to(_tl.float32)
+                else:
+                    c_prev = _tl.zeros((BLOCK_D,), dtype=_tl.float32)
+            else:
+                c_prev = _tl.load(o_base + (t - 1) * stride_ot, mask=mask_d, other=0.0).to(_tl.float32)
+            _tl.store(gu_base + t * stride_gut, g * (1.0 - f_t), mask=mask_d)
+            _tl.store(gf_base + t * stride_gfout_t, g * (c_prev - u_t), mask=mask_d)
+            g_carry = g * f_t
+        if HAS_INIT_STATE:
+            _tl.store(grad_init_ptr + pid_b * stride_gib + offs_d, g_carry, mask=mask_d)
+
+    class _TritonSSRUScan(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, u: torch.Tensor, f: torch.Tensor, init_state: Optional[torch.Tensor]):
+            u_c = u.contiguous().float() if (u.dtype != torch.float32 or not u.is_contiguous()) else u
+            f_c = f.contiguous().float() if (f.dtype != torch.float32 or not f.is_contiguous()) else f
+            b, t, d = u_c.shape
+            has_init = init_state is not None
+            init_c = (
+                (init_state.contiguous().float() if (init_state.dtype != torch.float32 or not init_state.is_contiguous()) else init_state)
+                if has_init
+                else u_c.new_empty(0)
+            )
+            out = torch.empty_like(u_c)
+            final = torch.empty((b, d), dtype=torch.float32, device=u_c.device)
+            block_d = 64
+            grid = (b, _triton.cdiv(d, block_d))
+            _ssru_scan_fwd_kernel[grid](
+                u_c, f_c, init_c, out, final,
+                t, d,
+                u_c.stride(0), u_c.stride(1),
+                f_c.stride(0), f_c.stride(1),
+                init_c.stride(0) if has_init else 0,
+                out.stride(0), out.stride(1),
+                final.stride(0),
+                HAS_INIT_STATE=has_init,
+                BLOCK_D=block_d,
+            )
+            ctx.has_init = has_init
+            ctx.save_for_backward(u_c, f_c, init_c, out)
+            return out, final
+
+        @staticmethod
+        def backward(ctx, grad_out: Optional[torch.Tensor], grad_final: Optional[torch.Tensor]):
+            u_c, f_c, init_c, out = ctx.saved_tensors
+            b, t, d = u_c.shape
+            has_init = ctx.has_init
+            has_grad_state = grad_final is not None
+            go_c = (
+                (grad_out.contiguous().float() if (grad_out.dtype != torch.float32 or not grad_out.is_contiguous()) else grad_out)
+                if grad_out is not None
+                else torch.zeros_like(out)
+            )
+            gf_c = (
+                (grad_final.contiguous().float() if (grad_final.dtype != torch.float32 or not grad_final.is_contiguous()) else grad_final)
+                if has_grad_state
+                else u_c.new_empty(0)
+            )
+            grad_u = torch.empty_like(u_c)
+            grad_f = torch.empty_like(f_c)
+            grad_init = torch.empty((b, d), dtype=torch.float32, device=u_c.device) if has_init else u_c.new_empty(0)
+            block_d = 64
+            grid = (b, _triton.cdiv(d, block_d))
+            _ssru_scan_bwd_kernel[grid](
+                u_c, f_c, init_c, out,
+                go_c, gf_c,
+                grad_u, grad_f, grad_init,
+                t, d,
+                u_c.stride(0), u_c.stride(1),
+                f_c.stride(0), f_c.stride(1),
+                init_c.stride(0) if has_init else 0,
+                out.stride(0), out.stride(1),
+                go_c.stride(0), go_c.stride(1),
+                gf_c.stride(0) if has_grad_state else 0,
+                grad_u.stride(0), grad_u.stride(1),
+                grad_f.stride(0), grad_f.stride(1),
+                grad_init.stride(0) if has_init else 0,
+                HAS_INIT_STATE=has_init,
+                HAS_GRAD_STATE=has_grad_state,
+                BLOCK_D=block_d,
+            )
+            return grad_u, grad_f, (grad_init if has_init else None)
+
+    def _triton_ssru_scan(
+        u: torch.Tensor, f: torch.Tensor, state: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _TritonSSRUScan.apply(u, f, state)
+
+
+def _parallel_ssru_scan(
+    u: torch.Tensor,
+    f: torch.Tensor,
+    state: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized FP32 Hillis-Steele prefix scan for c_t = f_t * c_{t-1} + (1 - f_t) * u_t."""
+    t = u.size(1)
+    a = f
+    b = (1.0 - f) * u
+    if state is not None:
+        b0 = b[:, :1] + f[:, :1] * state.unsqueeze(1)
+        b = b0 if t == 1 else torch.cat((b0, b[:, 1:]), dim=1)
+    step = 1
+    while step < t:
+        a_cur = a[:, step:]
+        b = torch.cat((b[:, :step], a_cur * b[:, :-step] + b[:, step:]), dim=1)
+        if (step << 1) < t:
+            a = torch.cat((a[:, :step], a_cur * a[:, :-step]), dim=1)
+        step <<= 1
+    return b, b[:, -1]
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -174,8 +370,14 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x.float() * norm).to(x.dtype) * self.weight
+        if _HAS_F_RMS_NORM:
+            if x.dtype == torch.float32:
+                return F.rms_norm(x, (x.size(-1),), self.weight, self.eps)
+            return F.rms_norm(x.float(), (x.size(-1),), None, self.eps).to(x.dtype) * self.weight
+        xf = x if x.dtype == torch.float32 else x.float()
+        norm = xf.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        out = xf * norm
+        return (out if x.dtype == torch.float32 else out.to(x.dtype)) * self.weight
 
 
 def precompute_rope_cache(
@@ -194,13 +396,26 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     # x: [B, H, T, D], cos/sin: [>=T, D/2]
     t = x.size(2)
     # Rotate in FP32 even when the attention projections run under AMP.
-    c = cos[:t].float()[None, None]
-    s = sin[:t].float()[None, None]
-    x1 = x[..., 0::2].float()
-    x2 = x[..., 1::2].float()
-    out1 = x1 * c - x2 * s
-    out2 = x1 * s + x2 * c
-    return torch.stack((out1, out2), dim=-1).flatten(-2).to(x.dtype)
+    c = cos[:t]
+    s = sin[:t]
+    if c.dtype != torch.float32:
+        c = c.float()
+    if s.dtype != torch.float32:
+        s = s.float()
+    c = c[None, None]
+    s = s[None, None]
+    xf = x if x.dtype == torch.float32 else x.float()
+    x1 = xf[..., 0::2]
+    x2 = xf[..., 1::2]
+    if not torch.is_grad_enabled():
+        out = torch.empty_like(xf)
+        out[..., 0::2] = x1 * c - x2 * s
+        out[..., 1::2] = x1 * s + x2 * c
+    else:
+        out1 = x1 * c - x2 * s
+        out2 = x1 * s + x2 * c
+        out = torch.stack((out1, out2), dim=-1).flatten(-2)
+    return out if out.dtype == x.dtype else out.to(x.dtype)
 
 
 class SwiGLUFFN(nn.Module):
@@ -217,8 +432,13 @@ class SwiGLUFFN(nn.Module):
 
 def normalize_qk(x: torch.Tensor) -> torch.Tensor:
     """Unit RMS per head bounds scaled dot products by sqrt(head_dim)."""
-    xf = x.float()
-    return (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+    if _HAS_F_RMS_NORM:
+        if x.dtype == torch.float32:
+            return F.rms_norm(x, (x.size(-1),), None, 1e-6)
+        return F.rms_norm(x.float(), (x.size(-1),), None, 1e-6).to(x.dtype)
+    xf = x if x.dtype == torch.float32 else x.float()
+    out = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)
+    return out if x.dtype == torch.float32 else out.to(x.dtype)
 
 
 class MultiHeadAttention(nn.Module):
@@ -246,12 +466,19 @@ class MultiHeadAttention(nn.Module):
         cached_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         b, t_q, d = q_in.shape
-        q = self.q_proj(q_in).view(b, t_q, self.n_heads, self.head_dim).transpose(1, 2)
+        q_proj_out = self.q_proj(q_in)
+        if t_q == 1:
+            q = q_proj_out.view(b, self.n_heads, 1, self.head_dim)
+        else:
+            q = q_proj_out.view(b, t_q, self.n_heads, self.head_dim).transpose(1, 2)
         if self.qk_norm:
             q = normalize_qk(q)
             if self.addr_scale is not None:
                 # Scale Q only: cached K/V remain independent of temperature.
-                q = q * self.addr_scale.clamp(0.25, 4.0).to(q.dtype)[None, :, None, None]
+                gain = self.addr_scale.clamp(0.25, 4.0)
+                if gain.dtype != q.dtype:
+                    gain = gain.to(q.dtype)
+                q = q * gain[None, :, None, None]
 
         if cached_kv is not None:
             k, v = cached_kv
@@ -274,7 +501,7 @@ class MultiHeadAttention(nn.Module):
             attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0,
         )
-        out = out.transpose(1, 2).contiguous().view(b, t_q, d)
+        out = out.reshape(b, 1, d) if t_q == 1 else out.transpose(1, 2).contiguous().view(b, t_q, d)
         return self.o_proj(out)
 
     def project_kv(self, kv_in: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -309,13 +536,19 @@ class ThinEncoderLayer(nn.Module):
         n1 = self.norm1 if norm1 is None else norm1
         n2 = self.norm2 if norm2 is None else norm2
         assert n1 is not None and n2 is not None, "Encoder layer norms must be provided"
-        x = x + self.res_scale * self.attn(n1(x), key_padding_mask=src_mask, rope=rope)
-        x = x + self.res_scale * self.ffn(n2(x))
+        x = torch.add(x, self.attn(n1(x), key_padding_mask=src_mask, rope=rope), alpha=self.res_scale)
+        x = torch.add(x, self.ffn(n2(x)), alpha=self.res_scale)
         return x
 
 
 def bound_ssru_update(u: torch.Tensor) -> torch.Tensor:
-    return u * torch.rsqrt(1.0 + u.square().mean(dim=-1, keepdim=True))
+    if _HAS_F_RMS_NORM:
+        if u.dtype == torch.float32:
+            return F.rms_norm(u, (u.size(-1),), None, 1.0)
+        return F.rms_norm(u.float(), (u.size(-1),), None, 1.0).to(u.dtype)
+    uf = u if u.dtype == torch.float32 else u.float()
+    out = uf * torch.rsqrt(1.0 + uf.square().mean(dim=-1, keepdim=True))
+    return out if u.dtype == torch.float32 else out.to(u.dtype)
 
 
 class SSRU(nn.Module):
@@ -340,22 +573,31 @@ class SSRU(nn.Module):
         b, t, d = x.shape
         # Keep the GEMM eligible for AMP. Sigmoid, 1-f and the recurrent
         # state need FP32 even when an incoming cached state is half precision.
-        u, f_logits = self.proj(x).float().chunk(2, dim=-1)
+        proj = self.proj(x)
+        if proj.dtype != torch.float32:
+            proj = proj.float()
+        u, f_logits = proj.chunk(2, dim=-1)
         if self.soft_bound:
             u = bound_ssru_update(u)
         f = torch.sigmoid(f_logits)
 
-        c = u.new_zeros(b, d) if state is None else state.float()
-
         if t == 1:
-            c = f[:, 0] * c + (1.0 - f[:, 0]) * u[:, 0]
-            return c.unsqueeze(1).to(x.dtype), c
+            u0 = u[:, 0]
+            f0 = f[:, 0]
+            if state is None:
+                c = (1.0 - f0) * u0
+            else:
+                c_prev = state if state.dtype == torch.float32 else state.float()
+                c = torch.lerp(u0, c_prev, f0)
+            out = c.unsqueeze(1)
+            return (out if out.dtype == x.dtype else out.to(x.dtype)), c
 
-        outs = []
-        for step in range(t):
-            c = f[:, step] * c + (1.0 - f[:, step]) * u[:, step]
-            outs.append(c)
-        return torch.stack(outs, dim=1).to(x.dtype), c
+        c_prev = None if state is None else (state if state.dtype == torch.float32 else state.float())
+        if u.is_cuda and _TRITON_SCAN_AVAILABLE:
+            outs, c = _triton_ssru_scan(u, f, c_prev)
+        else:
+            outs, c = _parallel_ssru_scan(u, f, c_prev)
+        return (outs if outs.dtype == x.dtype else outs.to(x.dtype)), c
 
 
 class SSRUDecoderLayer(nn.Module):
@@ -622,7 +864,7 @@ class DeepThinNMT(nn.Module):
             return logits
         if scales is None:
             scales = self.output_scales(self.embed.weight)
-        return logits * scales.to(logits.dtype)
+        return logits * (scales if scales.dtype == logits.dtype else scales.to(logits.dtype))
 
     def forward_ssru(
         self,
@@ -792,6 +1034,8 @@ class DeepThinNMT(nn.Module):
 
         sl_ids, sl_w = self._prepare_shortlist(shortlist_ids, ensure_blank=False)
         scales = self.output_scales(self.embed.weight) if sl_w is None else None
+        if scales is not None and scales.dtype != self.embed.weight.dtype:
+            scales = scales.to(self.embed.weight.dtype)
 
         for _ in range(max_new_tokens):
             x = self.embed(cur)

@@ -225,23 +225,24 @@ if HAS_TRITON:
         stride_sb,
         stride_wk,
         eps,
+        res_scale,
         D: tl.constexpr,
         BLOCK_B: tl.constexpr,
-        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SOFT_BOUND: tl.constexpr,
     ):
         """
-        Fused 1-step RMSNorm + SSRU(W_u, W_f, sigmoid, c_t = f*c_{t-1} + (1-f)*u) + Residual.
-        Keeps x_norm [BLOCK_B, D] and weight tiles in SMEM/registers; zero intermediate DRAM writes.
+        Fused 1-step full-row RMSNorm + SSRU(W_u, W_f, optional soft_bound, sigmoid,
+        c_t = f*c_{t-1} + (1-f)*u) + scaled Residual.
+        One program owns the full D row so RMSNorm and soft_bound reduce over all D channels
+        with zero redundant normalization.
         """
         pid_b = tl.program_id(0)
-        pid_n = tl.program_id(1)
-
         offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
         offs_d = tl.arange(0, D)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_b = offs_b < B
 
-        # 1. Load x [BLOCK_B, D] and compute RMSNorm in FP32 (matching model.RMSNorm exactly)
+        # 1. Load x [BLOCK_B, D] and compute FP32 inv_rms once per row
         x_full = tl.load(
             x_ptr + offs_b[:, None] * stride_xb + offs_d[None, :],
             mask=mask_b[:, None],
@@ -250,60 +251,114 @@ if HAS_TRITON:
         x_f32 = x_full.to(tl.float32)
         mean_sq = tl.sum(x_f32 * x_f32, axis=1) / D
         inv_rms = tl.rsqrt(mean_sq + eps)
-        norm_w = tl.load(norm_w_ptr + offs_d)
-        x_norm = (x_f32 * inv_rms[:, None]).to(x_full.dtype) * norm_w[None, :]
 
-        # 2. Compute u = x_norm @ W_u^T + b_u and f_logits = x_norm @ W_f^T + b_f
-        w_u_t = tl.load(w_u_t_ptr + offs_d[:, None] * stride_wk + offs_n[None, :])
-        w_f_t = tl.load(w_f_t_ptr + offs_d[:, None] * stride_wk + offs_n[None, :])
+        # 2. Accumulate full-row u and f_log over K tiles
+        u = tl.load(b_u_ptr + offs_d)[None, :].to(tl.float32) + tl.zeros((BLOCK_B, D), dtype=tl.float32)
+        f_log = tl.load(b_f_ptr + offs_d)[None, :].to(tl.float32) + tl.zeros((BLOCK_B, D), dtype=tl.float32)
+        for k_start in tl.static_range(0, D, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            x_k = tl.load(
+                x_ptr + offs_b[:, None] * stride_xb + offs_k[None, :],
+                mask=mask_b[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            nw_k = tl.load(norm_w_ptr + offs_k)
+            x_k_norm = (x_k * inv_rms[:, None]).to(x_full.dtype) * nw_k[None, :]
+            w_u_k = tl.load(w_u_t_ptr + offs_k[:, None] * stride_wk + offs_d[None, :])
+            w_f_k = tl.load(w_f_t_ptr + offs_k[:, None] * stride_wk + offs_d[None, :])
+            u += tl.dot(x_k_norm, w_u_k, out_dtype=tl.float32)
+            f_log += tl.dot(x_k_norm, w_f_k, out_dtype=tl.float32)
 
-        u = tl.dot(x_norm, w_u_t, out_dtype=tl.float32) + tl.load(b_u_ptr + offs_n)[None, :].to(tl.float32)
-        f_log = tl.dot(x_norm, w_f_t, out_dtype=tl.float32) + tl.load(b_f_ptr + offs_n)[None, :].to(tl.float32)
+        if SOFT_BOUND:
+            u = u * tl.rsqrt(1.0 + tl.sum(u * u, axis=1)[:, None] / D)
         f = tl.sigmoid(f_log)
 
-        # 3. Elementwise SSRU recurrence + residual add
+        # 3. FP32 SSRU recurrence + scaled residual
         c_prev = tl.load(
-            state_ptr + offs_b[:, None] * stride_sb + offs_n[None, :],
+            state_ptr + offs_b[:, None] * stride_sb + offs_d[None, :],
             mask=mask_b[:, None],
             other=0.0,
         ).to(tl.float32)
         c_new = f * c_prev + (1.0 - f) * u
-
-        x_res = tl.load(
-            x_ptr + offs_b[:, None] * stride_xb + offs_n[None, :],
-            mask=mask_b[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        x_out = x_res + c_new
+        x_out = x_f32 + res_scale * c_new
 
         tl.store(
-            out_state_ptr + offs_b[:, None] * stride_sb + offs_n[None, :],
-            c_new.to(x_full.dtype),
+            out_state_ptr + offs_b[:, None] * stride_sb + offs_d[None, :],
+            c_new,
             mask=mask_b[:, None],
         )
         tl.store(
-            out_x_ptr + offs_b[:, None] * stride_xb + offs_n[None, :],
+            out_x_ptr + offs_b[:, None] * stride_xb + offs_d[None, :],
             x_out.to(x_full.dtype),
             mask=mask_b[:, None],
         )
 
     @triton.jit
+    def _fused_rmsnorm_ssru_vec_kernel(
+        x_ptr,
+        state_ptr,
+        norm_w_ptr,
+        w_u_t_ptr,
+        b_u_ptr,
+        w_f_t_ptr,
+        b_f_ptr,
+        out_x_ptr,
+        out_state_ptr,
+        stride_wk,
+        eps,
+        res_scale,
+        D: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        SOFT_BOUND: tl.constexpr,
+    ):
+        """Specialized batch=1 fused RMSNorm + SSRU + optional soft_bound + scaled Residual."""
+        offs_d = tl.arange(0, D)
+        x_full = tl.load(x_ptr + offs_d)
+        x_f32 = x_full.to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / D + eps)
+
+        u = tl.load(b_u_ptr + offs_d).to(tl.float32)
+        f_log = tl.load(b_f_ptr + offs_d).to(tl.float32)
+        for k_start in tl.static_range(0, D, BLOCK_K):
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            x_k_f = tl.load(x_ptr + offs_k).to(tl.float32)
+            nw_k = tl.load(norm_w_ptr + offs_k)
+            x_k_norm = ((x_k_f * inv_rms).to(x_full.dtype) * nw_k).to(tl.float32)
+            w_u_k = tl.load(w_u_t_ptr + offs_k[:, None] * stride_wk + offs_d[None, :]).to(tl.float32)
+            w_f_k = tl.load(w_f_t_ptr + offs_k[:, None] * stride_wk + offs_d[None, :]).to(tl.float32)
+            u += tl.sum(x_k_norm[:, None] * w_u_k, axis=0)
+            f_log += tl.sum(x_k_norm[:, None] * w_f_k, axis=0)
+
+        if SOFT_BOUND:
+            u = u * tl.rsqrt(1.0 + tl.sum(u * u, axis=0) / D)
+        f = tl.sigmoid(f_log)
+        c_prev = tl.load(state_ptr + offs_d).to(tl.float32)
+        c_new = f * c_prev + (1.0 - f) * u
+        x_out = x_f32 + res_scale * c_new
+
+        tl.store(out_state_ptr + offs_d, c_new)
+        tl.store(out_x_ptr + offs_d, x_out.to(x_full.dtype))
+
+    @triton.jit
     def _fused_rmsnorm_linear_kernel(
         x_ptr,
         norm_w_ptr,
-        w_t_ptr,
+        w_ptr,
+        scales_ptr,
         out_ptr,
         B,
         stride_xb,
         stride_ob,
         stride_wk,
+        stride_wn,
         eps,
         D: tl.constexpr,
         N: tl.constexpr,
         BLOCK_B: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        HAS_SCALES: tl.constexpr,
     ):
-        """Fused RMSNorm + Linear projection (used for Cross-Attn Q_proj and DecNorm + LM_head)."""
+        """Fused RMSNorm + Linear projection (+ optional row output scales)."""
         pid_b = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -324,16 +379,57 @@ if HAS_TRITON:
         x_norm = (x_f32 * inv_rms[:, None]).to(x_full.dtype) * norm_w[None, :]
 
         w_t = tl.load(
-            w_t_ptr + offs_d[:, None] * stride_wk + offs_n[None, :],
+            w_ptr + offs_d[:, None] * stride_wk + offs_n[None, :] * stride_wn,
             mask=mask_n[None, :],
             other=0.0,
         )
         y = tl.dot(x_norm, w_t, out_dtype=tl.float32)
+        if HAS_SCALES:
+            sc = tl.load(scales_ptr + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+            y = y * sc[None, :]
         tl.store(
             out_ptr + offs_b[:, None] * stride_ob + offs_n[None, :],
             y.to(x_full.dtype),
             mask=mask_b[:, None] & mask_n[None, :],
         )
+
+    @triton.jit
+    def _fused_rmsnorm_linear_vec_kernel(
+        x_ptr,
+        norm_w_ptr,
+        w_ptr,
+        scales_ptr,
+        out_ptr,
+        stride_wk,
+        stride_wn,
+        eps,
+        D: tl.constexpr,
+        N: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_SCALES: tl.constexpr,
+    ):
+        """Specialized batch=1 fused RMSNorm + GEMV (+ optional row output scales)."""
+        pid_n = tl.program_id(0)
+        offs_d = tl.arange(0, D)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        x_full = tl.load(x_ptr + offs_d)
+        x_f32 = x_full.to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / D + eps)
+        norm_w = tl.load(norm_w_ptr + offs_d)
+        x_norm = ((x_f32 * inv_rms).to(x_full.dtype) * norm_w).to(tl.float32)
+
+        w_tile = tl.load(
+            w_ptr + offs_d[:, None] * stride_wk + offs_n[None, :] * stride_wn,
+            mask=mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        y = tl.sum(x_norm[:, None] * w_tile, axis=0)
+        if HAS_SCALES:
+            sc = tl.load(scales_ptr + offs_n, mask=mask_n, other=1.0).to(tl.float32)
+            y = y * sc
+        tl.store(out_ptr + offs_n, y.to(x_full.dtype), mask=mask_n)
 
     @triton.jit
     def _fused_rmsnorm_swiglu_up_kernel(
@@ -384,6 +480,46 @@ if HAS_TRITON:
             h.to(x_full.dtype),
             mask=mask_b[:, None] & mask_n[None, :],
         )
+
+    @triton.jit
+    def _fused_rmsnorm_swiglu_up_vec_kernel(
+        x_ptr,
+        norm_w_ptr,
+        w_gate_t_ptr,
+        w_up_t_ptr,
+        out_ptr,
+        stride_wk,
+        eps,
+        D: tl.constexpr,
+        D_FF: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Specialized batch=1 fused RMSNorm + SwiGLU(gate_up) + SiLU(gate)*up into [1, D_FF]."""
+        pid_n = tl.program_id(0)
+        offs_d = tl.arange(0, D)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < D_FF
+
+        x_full = tl.load(x_ptr + offs_d)
+        x_f32 = x_full.to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(x_f32 * x_f32, axis=0) / D + eps)
+        norm_w = tl.load(norm_w_ptr + offs_d)
+        x_norm = ((x_f32 * inv_rms).to(x_full.dtype) * norm_w).to(tl.float32)
+
+        w_g = tl.load(
+            w_gate_t_ptr + offs_d[:, None] * stride_wk + offs_n[None, :],
+            mask=mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        w_u = tl.load(
+            w_up_t_ptr + offs_d[:, None] * stride_wk + offs_n[None, :],
+            mask=mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        gate = tl.sum(x_norm[:, None] * w_g, axis=0)
+        up = tl.sum(x_norm[:, None] * w_u, axis=0)
+        h = (gate * tl.sigmoid(gate)) * up
+        tl.store(out_ptr + offs_n, h.to(x_full.dtype), mask=mask_n)
 
 
 def _select_block_b(B: int) -> int:
@@ -494,8 +630,14 @@ class AdaSSRUFastDecoder(nn.Module):
         return int(self.packed_decoder_weights.numel() * self.packed_decoder_weights.element_size())
 
     def _rmsnorm_ref(self, x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-        norm = x.float().pow(2).mean(dim=-1, keepdim=True).add(eps).rsqrt()
-        return (x.float() * norm).to(x.dtype) * w
+        if hasattr(F, "rms_norm"):
+            if x.dtype == torch.float32:
+                return F.rms_norm(x, (x.size(-1),), w, eps)
+            return F.rms_norm(x.float(), (x.size(-1),), None, eps).to(x.dtype) * w
+        xf = x if x.dtype == torch.float32 else x.float()
+        norm = xf.pow(2).mean(dim=-1, keepdim=True).add(eps).rsqrt()
+        out = xf * norm
+        return (out if x.dtype == torch.float32 else out.to(x.dtype)) * w
 
     @torch.inference_mode()
     def step_hidden(
@@ -512,41 +654,66 @@ class AdaSSRUFastDecoder(nn.Module):
 
         fused = self.use_triton and x.is_cuda
         if fused:
-            block_b = _select_block_b(B)
-            grid_b = triton.cdiv(B, block_b)
+            if B == 1:
+                x1 = torch.empty_like(x)
+                new_state = torch.empty((1, self.d_model), dtype=torch.float32, device=x.device)
+                _fused_rmsnorm_ssru_vec_kernel[(1,)](
+                    x, ssru_state, self.norm1_w,
+                    self.w_u_t, self.b_u, self.w_f_t, self.b_f,
+                    x1, new_state,
+                    self.w_u_t.stride(0),
+                    self.eps1, self.res_scale,
+                    D=self.d_model, BLOCK_K=64, SOFT_BOUND=self.soft_bound,
+                    num_warps=4, num_stages=2,
+                )
 
-        # The tiled kernel owns only 64 channels; a bounded candidate needs a
-        # reduction over the entire row, never one independent bound per tile.
-        if fused and not self.soft_bound and self.res_scale == 1.0:
+                # 2. Fused RMSNorm + Q_proj GEMV -> SDPA -> addmm O_proj + Residual
+                q_flat = torch.empty_like(x1)
+                _fused_rmsnorm_linear_vec_kernel[(triton.cdiv(self.d_model, 64),)](
+                    x1, self.norm2_w, self.w_q_t, self.w_q_t, q_flat,
+                    self.w_q_t.stride(0), self.w_q_t.stride(1),
+                    self.eps2,
+                    D=self.d_model, N=self.d_model, BLOCK_N=64, HAS_SCALES=False,
+                    num_warps=4, num_stages=2,
+                )
+                q = self._query(q_flat.view(1, self.n_heads, 1, self.head_dim))
+                attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0)
+                x2 = torch.addmm(x1, attn.reshape(1, self.d_model), self.w_o_t, alpha=self.res_scale)
+
+                # 3. Fused RMSNorm + SwiGLU(gate_up) GEMV -> addmm Down + Residual
+                ffn_mid = torch.empty((1, self.d_ff), dtype=x2.dtype, device=x2.device)
+                _fused_rmsnorm_swiglu_up_vec_kernel[(triton.cdiv(self.d_ff, 64),)](
+                    x2, self.norm3_w, self.w_gate_t, self.w_up_t, ffn_mid,
+                    self.w_gate_t.stride(0),
+                    self.eps3,
+                    D=self.d_model, D_FF=self.d_ff, BLOCK_N=64,
+                    num_warps=4, num_stages=2,
+                )
+                x3 = torch.addmm(x2, ffn_mid, self.w_down_t, alpha=self.res_scale)
+                return x3, new_state
+
+            block_b = _select_block_b(B)
+            ssru_block_b = min(block_b, 16) if self.d_model >= 512 else block_b
+            grid_b = triton.cdiv(B, block_b)
             x1 = torch.empty_like(x)
-            new_state = torch.empty_like(ssru_state)
-            _fused_rmsnorm_ssru_step_kernel[(grid_b, triton.cdiv(self.d_model, 64))](
+            new_state = torch.empty((B, self.d_model), dtype=torch.float32, device=x.device)
+            _fused_rmsnorm_ssru_step_kernel[(triton.cdiv(B, ssru_block_b),)](
                 x, ssru_state, self.norm1_w,
                 self.w_u_t, self.b_u, self.w_f_t, self.b_f,
                 x1, new_state,
                 B, x.stride(0), ssru_state.stride(0), self.w_u_t.stride(0),
-                self.eps1,
-                D=self.d_model, BLOCK_B=block_b, BLOCK_N=64,
+                self.eps1, self.res_scale,
+                D=self.d_model, BLOCK_B=ssru_block_b, BLOCK_K=64, SOFT_BOUND=self.soft_bound,
                 num_warps=4, num_stages=2,
             )
 
-        else:
-            r1 = self._rmsnorm_ref(x, self.norm1_w, self.eps1)
-            u = torch.addmm(self.b_u, r1, self.w_u_t).float()
-            if self.soft_bound:
-                u = bound_ssru_update(u)
-            f = torch.sigmoid(torch.addmm(self.b_f, r1, self.w_f_t).float())
-            new_state = f * ssru_state.float() + (1.0 - f) * u
-            x1 = torch.add(x, new_state.to(x.dtype), alpha=self.res_scale)
-
-        if fused:
             # 2. Fused RMSNorm + Q_proj (1 kernel) -> SDPA -> fused addmm O_proj + Residual
             q_flat = torch.empty_like(x1)
             _fused_rmsnorm_linear_kernel[(grid_b, triton.cdiv(self.d_model, 64))](
-                x1, self.norm2_w, self.w_q_t, q_flat,
-                B, x1.stride(0), q_flat.stride(0), self.w_q_t.stride(0),
+                x1, self.norm2_w, self.w_q_t, self.w_q_t, q_flat,
+                B, x1.stride(0), q_flat.stride(0), self.w_q_t.stride(0), self.w_q_t.stride(1),
                 self.eps2,
-                D=self.d_model, N=self.d_model, BLOCK_B=block_b, BLOCK_N=64,
+                D=self.d_model, N=self.d_model, BLOCK_B=block_b, BLOCK_N=64, HAS_SCALES=False,
                 num_warps=4, num_stages=2,
             )
             q = q_flat.view(B, self.n_heads, 1, self.head_dim)
@@ -568,9 +735,20 @@ class AdaSSRUFastDecoder(nn.Module):
             return x3, new_state
 
         # Exact PyTorch fallback (for CPU smoke tests or non-Triton environments)
+        r1 = self._rmsnorm_ref(x, self.norm1_w, self.eps1)
+        u = torch.addmm(self.b_u, r1, self.w_u_t)
+        u = u if u.dtype == torch.float32 else u.float()
+        if self.soft_bound:
+            u = bound_ssru_update(u)
+        f_log = torch.addmm(self.b_f, r1, self.w_f_t)
+        f = torch.sigmoid(f_log if f_log.dtype == torch.float32 else f_log.float())
+        c_prev = ssru_state if ssru_state.dtype == torch.float32 else ssru_state.float()
+        new_state = torch.lerp(u, c_prev, f)
+        x1 = torch.add(x, new_state if new_state.dtype == x.dtype else new_state.to(x.dtype), alpha=self.res_scale)
+
         r2 = self._rmsnorm_ref(x1, self.norm2_w, self.eps2)
         q = self._query((r2 @ self.w_q_t).view(B, self.n_heads, 1, self.head_dim))
-        attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0).view(B, self.d_model)
+        attn = F.scaled_dot_product_attention(q, cached_k, cached_v, attn_mask=src_mask, dropout_p=0.0).reshape(B, self.d_model)
         x2 = torch.addmm(x1, attn, self.w_o_t, alpha=self.res_scale)
 
         r3 = self._rmsnorm_ref(x2, self.norm3_w, self.eps3)
@@ -593,18 +771,50 @@ class AdaSSRUFastDecoder(nn.Module):
         if shortlist_w_t is not None:
             K = shortlist_w_t.size(1)
             if self.use_triton and x3.is_cuda:
-                block_b = _select_block_b(B)
                 logits = torch.empty((B, K), dtype=x3.dtype, device=x3.device)
-                _fused_rmsnorm_linear_kernel[(triton.cdiv(B, block_b), triton.cdiv(K, 64))](
-                    x3, self.dec_norm_w, shortlist_w_t, logits,
-                    B, x3.stride(0), logits.stride(0), shortlist_w_t.stride(0),
-                    self.eps_dec,
-                    D=self.d_model, N=K, BLOCK_B=block_b, BLOCK_N=64,
-                    num_warps=4, num_stages=2,
-                )
+                if B == 1:
+                    _fused_rmsnorm_linear_vec_kernel[(triton.cdiv(K, 64),)](
+                        x3, self.dec_norm_w, shortlist_w_t, shortlist_w_t, logits,
+                        shortlist_w_t.stride(0), shortlist_w_t.stride(1),
+                        self.eps_dec,
+                        D=self.d_model, N=K, BLOCK_N=64, HAS_SCALES=False,
+                        num_warps=4, num_stages=2,
+                    )
+                else:
+                    block_b = _select_block_b(B)
+                    _fused_rmsnorm_linear_kernel[(triton.cdiv(B, block_b), triton.cdiv(K, 64))](
+                        x3, self.dec_norm_w, shortlist_w_t, shortlist_w_t, logits,
+                        B, x3.stride(0), logits.stride(0), shortlist_w_t.stride(0), shortlist_w_t.stride(1),
+                        self.eps_dec,
+                        D=self.d_model, N=K, BLOCK_B=block_b, BLOCK_N=64, HAS_SCALES=False,
+                        num_warps=4, num_stages=2,
+                    )
                 return logits, new_state
             h_norm = self._rmsnorm_ref(x3, self.dec_norm_w, self.eps_dec)
             return h_norm @ shortlist_w_t, new_state
+
+        if self.use_triton and x3.is_cuda:
+            has_scales = self.logit_scales is not None
+            scales_ptr = self.logit_scales if has_scales else self.embed_w
+            logits = torch.empty((B, self.vocab_size), dtype=x3.dtype, device=x3.device)
+            if B == 1:
+                _fused_rmsnorm_linear_vec_kernel[(triton.cdiv(self.vocab_size, 64),)](
+                    x3, self.dec_norm_w, self.embed_w, scales_ptr, logits,
+                    self.embed_w.stride(1), self.embed_w.stride(0),
+                    self.eps_dec,
+                    D=self.d_model, N=self.vocab_size, BLOCK_N=64, HAS_SCALES=has_scales,
+                    num_warps=4, num_stages=2,
+                )
+            else:
+                block_b = _select_block_b(B)
+                _fused_rmsnorm_linear_kernel[(triton.cdiv(B, block_b), triton.cdiv(self.vocab_size, 64))](
+                    x3, self.dec_norm_w, self.embed_w, scales_ptr, logits,
+                    B, x3.stride(0), logits.stride(0), self.embed_w.stride(1), self.embed_w.stride(0),
+                    self.eps_dec,
+                    D=self.d_model, N=self.vocab_size, BLOCK_B=block_b, BLOCK_N=64, HAS_SCALES=has_scales,
+                    num_warps=4, num_stages=2,
+                )
+            return logits, new_state
 
         h_norm = self._rmsnorm_ref(x3, self.dec_norm_w, self.eps_dec)
         logits = F.linear(h_norm, self.embed_w)
@@ -685,25 +895,24 @@ class AdaSSRUTranslator:
         self.stream = torch.cuda.Stream(device=device)
         self.stream.wait_stream(torch.cuda.current_stream(device))
         self.pinner = AdaL2Pinner()
+        self.buckets = sorted({b for b in (32, 64, 128, 256, 512) if b < cfg.max_len} | {cfg.max_len})
+        self.enc_graphs = {}
         self.graphs = {}
         with torch.cuda.device(device), torch.cuda.stream(self.stream):
             self.decoder = AdaSSRUFastDecoder(model)
-            self.src = torch.full((1, cfg.max_len), cfg.pad_id, device=device, dtype=torch.long)
-            self.valid = torch.ones_like(self.src, dtype=torch.bool)
             self.cur = torch.full((1,), cfg.bos_id, device=device, dtype=torch.long)
             self.state = torch.zeros(1, cfg.d_model, dtype=torch.float32, device=device)
             self.tokens = torch.empty(8, dtype=torch.long, device=device)
             self.start, self.encoded, self.end = (torch.cuda.Event(enable_timing=True) for _ in range(3))
-            self.encoder = self._capture(self._encode)
-            self.encoder.replay()  # Populate K/V for the first decoder warmup.
+            self._get_encoder(self.buckets[0])  # Warm up the smallest bucket.
 
     def __enter__(self):
-        with torch.cuda.device(self.src.device):
+        with torch.cuda.device(self.cur.device):
             self.pin_status = self.pinner.pin_tensor(self.decoder.packed_decoder_weights, self.stream)
         return self
 
     def __exit__(self, *exc):
-        with torch.cuda.device(self.src.device):
+        with torch.cuda.device(self.cur.device):
             self.pinner.reset(self.stream)
 
     def _capture(self, fn):
@@ -714,12 +923,37 @@ class AdaSSRUTranslator:
             fn()
         return graph
 
-    def _encode(self):
-        encoded = self.model.encode(self.src, src_mask=self.valid)
-        k, v = self.model.decoder_layers[0].cross_attn.project_kv(encoded)
-        self.k, self.v = k.half(), v.half()
+    def _select_bucket(self, length: int) -> int:
+        for bucket in self.buckets:
+            if length <= bucket:
+                return bucket
+        return self.cfg.max_len
 
-    def _capture_decode(self, capacity):
+    def _get_encoder(self, bucket_len: int):
+        if bucket_len in self.enc_graphs:
+            return self.enc_graphs[bucket_len]
+        device = self.cur.device
+        head_dim = self.cfg.d_model // self.cfg.n_heads
+        src = torch.full((1, bucket_len), self.cfg.pad_id, device=device, dtype=torch.long)
+        valid = torch.ones_like(src, dtype=torch.bool)
+        k_buf = torch.empty((1, self.cfg.n_heads, bucket_len, head_dim), device=device, dtype=torch.float16)
+        v_buf = torch.empty_like(k_buf)
+
+        def encode_bucket():
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                encoded = self.model.encode(src, src_mask=valid)
+                k, v = self.model.decoder_layers[0].cross_attn.project_kv(encoded)
+            k_buf.copy_(k)
+            v_buf.copy_(v)
+
+        graph = self._capture(encode_bucket)
+        graph.replay()  # Populate K/V buffers before any decode warmup.
+        entry = (graph, src, valid, k_buf, v_buf)
+        self.enc_graphs[bucket_len] = entry
+        return entry
+
+    def _capture_decode(self, bucket_len: int, capacity: int):
+        _, _, valid, k_buf, v_buf = self.enc_graphs[bucket_len]
         # Static addresses, not static vocabulary: refresh IDs and projection for every sentence.
         ids = weights = None
         if capacity:
@@ -729,7 +963,7 @@ class AdaSSRUTranslator:
         def chunk():
             cur, state = self.cur, self.state
             for i in range(self.tokens.numel()):
-                logits, state = self.decoder.step_logits(cur, state, self.k, self.v, weights, self.valid)
+                logits, state = self.decoder.step_logits(cur, state, k_buf, v_buf, weights, valid)
                 idx = logits.argmax(dim=-1)
                 cur = idx if ids is None else ids.index_select(0, idx)
                 self.tokens[i:i+1].copy_(cur)
@@ -743,19 +977,22 @@ class AdaSSRUTranslator:
         if src_ids.ndim != 2 or src_ids.size(0) != 1 or not 0 < src_ids.size(1) <= self.cfg.max_len:
             raise ValueError('Expected one nonempty sentence within model max_len')
         length = src_ids.size(1)
+        bucket_len = self._select_bucket(length)
         n = shortlist_ids.numel() if shortlist_ids is not None else 0
         capacity = max(1024, 1 << (n - 1).bit_length()) if n else 0
-        device = self.src.device
+        key = (bucket_len, capacity)
+        device = self.cur.device
         self.stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.device(device), torch.cuda.stream(self.stream):
-            if capacity not in self.graphs:
-                self.graphs[capacity] = self._capture_decode(capacity)
-            graph, ids, weights = self.graphs[capacity]
+            enc_graph, src, valid, _, _ = self._get_encoder(bucket_len)
+            if key not in self.graphs:
+                self.graphs[key] = self._capture_decode(bucket_len, capacity)
+            graph, ids, weights = self.graphs[key]
             self.start.record()
-            self.src[:, :length].copy_(src_ids)
-            self.valid[:, :length].fill_(True)
-            self.valid[:, length:].fill_(False)
-            self.encoder.replay()
+            src[:, :length].copy_(src_ids)
+            valid[:, :length].fill_(True)
+            valid[:, length:].fill_(False)
+            enc_graph.replay()
             self.encoded.record()
             if n:
                 sl = shortlist_ids.reshape(-1)

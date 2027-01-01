@@ -11,8 +11,10 @@ from unittest.mock import patch
 import torch
 
 import train
-from model import (DeepThinNMT, NMTConfig, SSRU, apply_rope, count_component_parameters,
-                   estimate_model_size, fake_quant_activation_quint8, precompute_rope_cache)
+from ada_ssru_smem import AdaSSRUFastDecoder
+from model import (DeepThinNMT, NMTConfig, RMSNorm, SSRU, _parallel_ssru_scan, apply_rope,
+                   bound_ssru_update, count_component_parameters, estimate_model_size,
+                   fake_quant_activation_quint8, normalize_qk, precompute_rope_cache)
 from scripts import rebuild_v2_two_stage
 
 
@@ -501,6 +503,113 @@ class TrainingStability(unittest.TestCase):
             set(),
         )
         self.assertEqual(filtered, [("Hello world.", "你好，世界。")])
+
+    def test_ssru_parallel_scan_matches_sequential_fwd_and_bwd(self):
+        def seq_ref(u, f, state):
+            c = torch.zeros(u.size(0), u.size(2), dtype=u.dtype) if state is None else state
+            outs = []
+            for t in range(u.size(1)):
+                c = f[:, t] * c + (1.0 - f[:, t]) * u[:, t]
+                outs.append(c)
+            return torch.stack(outs, dim=1), c
+
+        for seq_len in (1, 2, 7, 16, 65, 192):
+            for with_state in (False, True):
+                with self.subTest(T=seq_len, with_state=with_state):
+                    u1 = torch.randn(3, seq_len, 32, requires_grad=True)
+                    f_raw = torch.randn(3, seq_len, 32)
+                    f1 = torch.sigmoid(f_raw).clone().detach().requires_grad_(True)
+                    s1 = torch.randn(3, 32, requires_grad=True) if with_state else None
+
+                    u2 = u1.detach().clone().requires_grad_(True)
+                    f2 = f1.detach().clone().requires_grad_(True)
+                    s2 = s1.detach().clone().requires_grad_(True) if with_state else None
+
+                    y1, c1 = seq_ref(u1, f1, s1)
+                    y2, c2 = _parallel_ssru_scan(u2, f2, s2)
+                    torch.testing.assert_close(y2, y1, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(c2, c1, atol=1e-5, rtol=1e-5)
+
+                    (y1.square().mean() + c1.mean()).backward()
+                    (y2.square().mean() + c2.mean()).backward()
+                    torch.testing.assert_close(u2.grad, u1.grad, atol=1e-5, rtol=1e-5)
+                    torch.testing.assert_close(f2.grad, f1.grad, atol=1e-5, rtol=1e-5)
+                    if with_state:
+                        torch.testing.assert_close(s2.grad, s1.grad, atol=1e-5, rtol=1e-5)
+
+    def test_fused_rmsnorm_rope_and_bound_parity(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(2, 5, 64, dtype=dtype, requires_grad=True)
+                norm = RMSNorm(64)
+                y = norm(x)
+                xf = x.float()
+                ref = (xf * xf.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()).to(dtype) * norm.weight
+                atol = 1e-6 if dtype == torch.float32 else 2e-2
+                torch.testing.assert_close(y, ref, atol=atol, rtol=atol)
+
+                q_ref = (xf * xf.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()).to(dtype)
+                torch.testing.assert_close(normalize_qk(x), q_ref, atol=atol, rtol=atol)
+
+                b_ref = (xf * torch.rsqrt(1.0 + xf.square().mean(-1, keepdim=True))).to(dtype)
+                torch.testing.assert_close(bound_ssru_update(x), b_ref, atol=atol, rtol=atol)
+
+                cos, sin = precompute_rope_cache(8, 32)
+                xr = torch.randn(2, 2, 5, 32, dtype=dtype)
+                c = cos[:5][None, None]
+                s = sin[:5][None, None]
+                x1, x2 = xr[..., 0::2].float(), xr[..., 1::2].float()
+                rope_ref = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2).to(dtype)
+                torch.testing.assert_close(apply_rope(xr, cos, sin), rope_ref, atol=atol, rtol=atol)
+                with torch.inference_mode():
+                    torch.testing.assert_close(apply_rope(xr, cos, sin), rope_ref, atol=atol, rtol=atol)
+
+    def test_ada_fast_decoder_cpu_parity_with_new_defaults(self):
+        model = tiny_model("ssru", dec_layers=1).eval()
+        fast_dec = AdaSSRUFastDecoder(model, dtype=torch.float32, use_triton=False)
+        for batch_size in (1, 4):
+            with self.subTest(batch_size=batch_size):
+                src = torch.randint(4, 32, (batch_size, 7))
+                cur = torch.randint(4, 32, (batch_size,))
+                state = torch.randn(batch_size, 64) * 0.1
+                enc_out = model.encode(src)
+                ck, cv = model.decoder_layers[0].cross_attn.project_kv(enc_out)
+
+                h_ref, st_ref = model.decoder_layers[0](
+                    model.embed(cur.unsqueeze(1)), enc_out, ssru_state=state, cached_kv=(ck, cv)
+                )
+                logits_ref = model.project_logits(model.dec_norm(h_ref))[:, 0]
+                logits_fast, st_fast = fast_dec.step_logits(cur, state, ck, cv)
+                torch.testing.assert_close(st_fast, st_ref, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(logits_fast, logits_ref, atol=1e-5, rtol=1e-5)
+
+                sl_ids = torch.tensor([0, 4, 7, 11, 19])
+                sl_w_t = fast_dec.shortlist_weights(sl_ids).t().contiguous()
+                sl_logits, sl_st = fast_dec.step_logits(cur, state, ck, cv, shortlist_w_t=sl_w_t)
+                torch.testing.assert_close(sl_st, st_ref, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(sl_logits, logits_ref[:, sl_ids], atol=1e-5, rtol=1e-5)
+
+    def test_compute_batch_loss_uses_module_call(self):
+        pairs = [([4, 5, 6], [7, 8])]
+        batch = train.collate_nmt(pairs)
+        ctc_fn = torch.nn.CTCLoss(reduction="none")
+        for decoder in ("ssru", "ctc", "ctc_refine"):
+            with self.subTest(decoder=decoder):
+                model = tiny_model(decoder)
+                called = False
+
+                def pre_hook(_mod, _args, _kwargs):
+                    nonlocal called
+                    called = True
+
+                handle = model.register_forward_pre_hook(pre_hook, with_kwargs=True)
+                try:
+                    train.compute_batch_loss(
+                        model, batch, torch.device("cpu"), ctc_fn, 0.05, 0.5, False, torch.float32
+                    )
+                finally:
+                    handle.remove()
+                self.assertTrue(called)
 
 
 if __name__ == "__main__":

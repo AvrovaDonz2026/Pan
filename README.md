@@ -365,6 +365,7 @@ CPU 回归测试可运行 `python3 -m unittest discover -s tests -v`（共 26 �
 | `--lr_schedule` / `--wsd_decay_ratio` | `cosine` / `0.2` | 支持 `wsd`（4080 脚本 `0.4`），搭配 `--encoder_lr_scale` / `--decoder_lr_scale` / `--embed_lr_scale` |
 | `--qat_per_token` / `--qat_start_ratio` / `--qat_act_start_ratio` | 开启 / `0.85` / 未设 | 逐 token 动态 `quint8` 激活伪量化；可选分阶段 Weight-only → Weight+Activation 切换 |
 | `--z_loss_weight` / `--health_gate_*` | `0.0` / 关闭 | 可选 FP32 logit Z-loss（验证集不计入）与早停健康闸门（触发写 `failure_forensics.pt`） |
+| `--compile` / `--compile_mode` | 关闭 / `default` | 可选 `torch.compile` 融合前后向算子（`compute_batch_loss` 走 `__call__`，切换 QAT 后自动重编译） |
 
 #### 可选：重配 v2.1 第二阶段语料
 
@@ -402,7 +403,7 @@ python3 eval.py \
   --report_json /content/drive/MyDrive/pan/ab_exp_v1/eval/ssru_flores200.json
 ```
 
-**CUDA 单句翻译**：安装 Triton 后，单层 SSRU 可用 `--fast_decode` 捕获编码与解码图。编码器使用 FP32，解码器使用 FP16，QAT 检查点以浮点权重运行，不模拟量化。候选词表按句更新，去掉 `--shortlist` 即使用全词表。CPU、INT8 和 CTC 请沿用默认路径。首次捕获有额外开销，FP16 译文可能与 FP32 不同。
+**CUDA 单句翻译**：安装 Triton 后，单层 SSRU 可用 `--fast_decode` 捕获分桶 FP16 编码（`32/64/128/256`）与 FP16 解码图，原生支持 `soft_bound` / `res_scale` 的整行 Triton 融合核与 `batch=1` 向量核。QAT 检查点以浮点权重运行，不模拟量化。候选词表按句更新，去掉 `--shortlist` 即使用全词表。CPU、INT8 和 CTC 请沿用默认路径。首次捕获有额外开销，FP16 译文可能与 FP32 不同。
 
 ```bash
 python3 eval.py --checkpoint "$CHECKPOINT" --use_ema --device cuda --fast_decode \
