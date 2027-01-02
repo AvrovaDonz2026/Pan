@@ -4,11 +4,28 @@
 
 Pan 是面向端侧 CPU 的轻量级英译中模型。它采用深瘦编码器和单层 SSRU 解码器，目标是在 4 核 CPU、单请求、`batch=1` 下达到每秒 1,000 个以上的输出 token，INT8 权重控制在 10–20 MB。
 
-**下载模型**：[v7-12l-20k](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l-20k) 使用 20,000 对口语增补，在 Pan UI 和 FLORES-200 dev 上得分更高；[v7-12l](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l) 在复杂长句和 FLORES-200 devtest 上的 BLEU 更高。两版各有 1,436 万参数，词表均为 12,288，但词元编号不同。**权重、SentencePiece 和 Shortlist 必须取自同一版本目录**，无需下载训练语料。
+**CPU 推理**可直接下载 [ONNX Runtime 量化包](https://huggingface.co/AvrovaDonz/Pan/tree/main/onnx-u8)，无需 PyTorch 或 `ema.pt`。
+
+**FP32 EMA**：[v7-12l-20k](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l-20k) 使用 20,000 对口语增补，在 Pan UI 和 FLORES-200 dev 上得分更高；[v7-12l](https://huggingface.co/AvrovaDonz/Pan/tree/main/v7-12l) 在复杂长句和 FLORES-200 devtest 上的 BLEU 更高。两版各有 1,436 万参数，词表均为 12,288，但词元编号不同。**权重、SentencePiece 和 Shortlist 必须取自同一版本目录**，无需下载训练语料。
 
 历史基线 `mix-v1` 在 FLORES-200 dev 的 997 句上取得 BLEU 18.02、chrF++ 13.07。只需代码时，可运行 `GIT_LFS_SKIP_SMUDGE=1 git clone https://github.com/AvrovaDonz2026/Pan.git` 跳过大文件下载。
 
 ## 英译中质量基准：两代 12 层模型
+
+### ONNX Runtime 动态量化（U8U8）
+
+[两版量化包](https://huggingface.co/AvrovaDonz/Pan/commit/6566685520675b26bc450cc7a38809adee6fe2da)均在 FLORES-200 devtest 的 1,012 句上实测，使用各自的 Shortlist、单句贪心解码和 SacreBLEU 2.6.0（BLEU `tok:zh`）。差值为量化版减去同版本 FP32 EMA，按未舍入的分数计算。
+
+| 量化包下载 | 完整包大小 | BLEU | Δ BLEU | chrF++ | Δ chrF++ |
+|---|---:|---:|---:|---:|---:|
+| [v7-12l](https://huggingface.co/AvrovaDonz/Pan/tree/main/onnx-u8/v7-12l) | 25.69 MiB | **19.69** | +0.05 | **14.05** | +0.11 |
+| [v7-12l-20k](https://huggingface.co/AvrovaDonz/Pan/tree/main/onnx-u8/v7-12l-20k) | 25.68 MiB | 19.02 | −0.19 | 13.65 | −0.12 |
+
+编码器的 74 个和解码器的 5 个常量权重矩阵乘法使用按输出通道量化的 `uint8` 权重和动态 `uint8` 激活。词嵌入与候选输出投影保留 FP32，量化后译文可能改变。表中体积包含推理脚本、词表和 Shortlist，不能直接与下文的纯 INT8 权重估算值比较。
+
+请下载完整目录，`encoder.onnx` 和 `decoder_step.onnx` 共享同目录的 `embedding.bin`。安装 `numpy`、`sentencepiece` 和 `onnxruntime` 后，在包内运行 `python translate.py "The download should finish in about five minutes."`。输入超过 192 个词元时请先分句。
+
+### FP32 EMA
 
 **独立口语测试没有明确胜者。** 新版在 BMELD 上的 COMET 高 0.11 分，按对话做 10,000 次配对重采样，差值的 95% 置信区间为 [−0.44, +0.66]。其余四组 COMET 差值的置信区间也都包含零。
 
